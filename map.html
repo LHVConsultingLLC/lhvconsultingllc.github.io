@@ -1142,7 +1142,7 @@ var Q = new URLSearchParams(location.search);
 var LOOK = (function(){ try { if (Q.get('look') === '1') sessionStorage.setItem('lhv_look', '1'); else if (Q.get('look') === '0') sessionStorage.removeItem('lhv_look'); return sessionStorage.getItem('lhv_look') === '1'; } catch (e) { return Q.get('look') === '1'; } })();
 var MOCK = window.__DESK_MOCK || null;   // folder URL of a mock drive file — localhost + ?mock= ONLY (see <head>)
 var MOCK_ASOF = MOCK && /^\d{4}-\d{2}-\d{2}$/.test(Q.get('asof') || '') ? Q.get('asof') : null;   // mock only: pretend today is this date
-var DESK_BUILD = 'desk-p94';
+var DESK_BUILD = 'desk-p94b';
 // ROUTING lives in a SEPARATE module, docs/desk/route.js, which plugs in through DeskAPI
 // below (section 13) when the page is opened with ?route=1: "Route here" on every parcel
 // card, started by the driver only — never automatically, never chained to the next stop.
@@ -2218,6 +2218,14 @@ function jobLabelStr(){ var j = state.job || {}; return [j.county, j.company, j.
 function _jobMeta(){ var j = state.job || {};   // bucket mode: company is the bucket → null, exactly like the phone
   return { company: null, state: j.state || null, county: j.county || null, year: j.year || String(j.date||'').split('-')[0] || null, bucket: j.bucket || null }; }
 function _jobSig(){ return state.job ? (state.job.bucket + '|' + state.job.date) : null; }
+/* desk-p94b: clear a session node 20 children per write (each write stays under Firebase's 1,000-functions cap) */
+function _clearBatched(path, node){
+  var keys = Object.keys(node || {}), p = Promise.resolve();
+  for (var i = 0; i < keys.length; i += 20) (function(chunk){
+    p = p.then(function(){ var u = {}; chunk.forEach(function(k){ u[k] = null; }); return link.update(path, u); });
+  })(keys.slice(i, i + 20));
+  return p;
+}
 function publishJob(){
   if (LOOK) return;   // look-only never publishes a job (its writes are dropped anyway) — and never follows/guards the live session
   if (!link || !link.connected || !state.job || !state.job.bucket || _jobPublishing) return;
@@ -2248,9 +2256,13 @@ function publishJob(){
       // publish retries on the next change).
       console.log('[desk] job changed (' + prev + ' -> ' + jf + '): old session kept in _archive, then cleared');
       var _ak = '_archive/switch_' + String(prev).split('/').pop().replace(/[.#$\[\]\/]/g, '_') + '_' + Date.now();
-      return withTimeout(Promise.all(['logs', 'shipped', 'aiComments', 'aiRatings', 'photoCounts'].map(function(k){ return link.once(k); })), 20000)
-        .then(function(v){ return (v[0] || v[1]) ? withTimeout(link.set(_ak, { from: String(prev), to: jf, at: Date.now(), build: DESK_BUILD,
+      var _v = null;
+      return withTimeout(Promise.all(['logs', 'shipped', 'aiComments', 'aiRatings', 'photoCounts', 'aiRequests'].map(function(k){ return link.once(k); })), 20000)
+        .then(function(v){ _v = v; return (v[0] || v[1]) ? withTimeout(link.set(_ak, { from: String(prev), to: jf, at: Date.now(), build: DESK_BUILD,
             logs: v[0] || null, shipped: v[1] || null, aiComments: v[2] || null, aiRatings: v[3] || null, photoCounts: v[4] || null }), 20000) : null; })
+        /* desk-p94b (12/6, hotfix on p94 = field-log desk-p112's one change): logs and aiRequests cleared 20 children per write
+           (Firebase refuses a write that triggers more than 1,000 functions; RF Sumter -> Colleton, 210 logs, 14 tries failed) */
+        .then(function(){ return withTimeout(_clearBatched('logs', _v[0]).then(function(){ return _clearBatched('aiRequests', _v[5]); }), 120000); })
         .then(function(){ return withTimeout(Promise.all([link.set('logs', null), link.set('shipped', null), link.set('aiComments', null), link.set('aiRatings', null), link.set('aiRequests', null),
               link.update('', { photoCounts: {}, resetNonce: Date.now() })]), 20000); });
     }
