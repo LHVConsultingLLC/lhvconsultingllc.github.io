@@ -1142,7 +1142,7 @@ var Q = new URLSearchParams(location.search);
 var LOOK = (function(){ try { if (Q.get('look') === '1') sessionStorage.setItem('lhv_look', '1'); else if (Q.get('look') === '0') sessionStorage.removeItem('lhv_look'); return sessionStorage.getItem('lhv_look') === '1'; } catch (e) { return Q.get('look') === '1'; } })();
 var MOCK = window.__DESK_MOCK || null;   // folder URL of a mock drive file — localhost + ?mock= ONLY (see <head>)
 var MOCK_ASOF = MOCK && /^\d{4}-\d{2}-\d{2}$/.test(Q.get('asof') || '') ? Q.get('asof') : null;   // mock only: pretend today is this date
-var DESK_BUILD = 'desk-p94b';
+var DESK_BUILD = 'desk-p112';
 // ROUTING lives in a SEPARATE module, docs/desk/route.js, which plugs in through DeskAPI
 // below (section 13) when the page is opened with ?route=1: "Route here" on every parcel
 // card, started by the driver only — never automatically, never chained to the next stop.
@@ -1264,6 +1264,16 @@ function seqAwaitingUpload(log) {
   var shot = Math.max(Number(log.photoCount || 0), Number(log.shotCount || 0));   // shotCount: frames shot, written at STOP (10/19)
   var confirmed = Number((_photoCounts && _photoCounts[log.seq]) || 0);
   return shot > 0 && confirmed < shot;
+}
+// ROLLOVER GATE (Dustin 11/28: "anything that's just not actually closed doesn't get swept off a map"). The ONLY parcels a
+// day-rollover cleanup may touch: CLOSED, from a day before today, still stuck in uploading. A lock, a select, a camera
+// open or frames shot without a close are never swept, cleared, marked driven or taken off the map; they stay as they
+// are (To drive / Not closed). Every rollover/carry-over sweep goes through this. Test: tools/app/test_rollover_unclosed.js
+function _rolloverSweepable(log, today) {
+  if (!log || log.closed !== true) return false;
+  var d = String(log.driveDate || '').trim().slice(0, 10), t = String(today || '').slice(0, 10);
+  if (!d || !t || d >= t) return false;
+  return seqAwaitingUpload(log);
 }
 function _isNvfrCall(l){
   if (!l) return false;
@@ -1546,6 +1556,14 @@ function FirebaseLink(){
   self.authState = function(){ var u = null; try { u = firebase.auth().currentUser; } catch (e) {} return { ok: !!u, heals: _authW.heals, lastHeal: _authW.lastHeal, err: _authW.err, lost: _authW.lost }; };
   function _authHeal(why){ if (Date.now() - _authW.lastHeal < 60000) return; _authW.lastHeal = Date.now(); _authW.heals++; _authW.err = String(why || '').slice(0, 60);
     try { lsnLog('auth-heal', { why: why }); } catch (e) {} signInKeyed(); }
+  /* AN IPAD STORAGE ERROR STARTS THE CHECK AT ONCE (desk-p106, 11/26). After iOS suspends the app, WebKit can close IndexedDB under
+     Firebase ("Attempt to get records from database without an in-progress transaction"); the sign-in can drop with it. The 20 s
+     watchdog needed two misses plus the heal (about a minute). Now that error runs the check right away and again 5 s later: no user
+     = sign in again with the driver's key at once. A page that is still signed in does nothing. */
+  self.authKick = function(why){ var chk = function(){ try {
+      if (MOCK || LOOK || !window.firebase || !firebase.apps || !firebase.apps.length) return;
+      if (!firebase.auth().currentUser && (self.ready || _authW.ok)) _authHeal('idb: ' + String(why || '').slice(0, 40));
+    } catch (e) {} }; chk(); setTimeout(chk, 5000); };
   setInterval(function(){
     try {
       if (MOCK || LOOK || !window.firebase || !firebase.apps || !firebase.apps.length) return;
@@ -1783,7 +1801,13 @@ function _followSessionCounty(v){
     if (!sb || !cur || sb === cur || _jobPublishing || _jobPublishedFor !== _jobSig()) return;
     clearTimeout(_followT);
     if (_camOpen) { _followT = setTimeout(function(){ _followSessionCounty(v); }, 5000); return; }
-    if (window._todayOpen) Promise.resolve(window._todayOpen(sb)).then(function(ok){ if (!ok) console.log('[desk] session moved to ' + sb + ': not saved on this laptop'); }).catch(function(){});
+    /* desk-p96 (11/24, Dustin: "If we tell the chat to switch the map, I want the map switched"): a county the session moved to
+       that is not saved here, or not on today's schedule, is fetched from the server and opened now (the forced switch's path) */
+    /* desk-p97 (11/24, Dustin: "The rule itself is fine ... there needs to be a I'm the boss override"): that server fetch is the
+       OWNER ORDER's path only (office Switch county / a chat on his word, sessions/<DRIVER>/ownerSwitch); otherwise the saved copy as before */
+    var _fs = function(){ if (!(window._ownerOrderFor && window._ownerOrderFor(sb))) return; if (typeof _fsw !== 'undefined' && _fsw.want === sb) return; if (window.__deskForceSwitch) window.__deskForceSwitch(sb, Date.now()); };
+    if (window._todayOpen) Promise.resolve(window._todayOpen(sb)).then(function(ok){ if (!ok) { console.log('[desk] session moved to ' + sb + ': not saved here' + (window._ownerOrderFor && window._ownerOrderFor(sb) ? '; owner order: fetching it from the server' : '')); _fs(); } }).catch(_fs);
+    else _fs();
   } catch (e) {}
 }
 window._followSessionCounty = _followSessionCounty;
@@ -2218,7 +2242,7 @@ function jobLabelStr(){ var j = state.job || {}; return [j.county, j.company, j.
 function _jobMeta(){ var j = state.job || {};   // bucket mode: company is the bucket → null, exactly like the phone
   return { company: null, state: j.state || null, county: j.county || null, year: j.year || String(j.date||'').split('-')[0] || null, bucket: j.bucket || null }; }
 function _jobSig(){ return state.job ? (state.job.bucket + '|' + state.job.date) : null; }
-/* desk-p94b: clear a session node 20 children per write (each write stays under Firebase's 1,000-functions cap) */
+/* desk-p112: clear a session node 20 children per write (each write stays under Firebase's 1,000-functions cap) */
 function _clearBatched(path, node){
   var keys = Object.keys(node || {}), p = Promise.resolve();
   for (var i = 0; i < keys.length; i += 20) (function(chunk){
@@ -2260,8 +2284,9 @@ function publishJob(){
       return withTimeout(Promise.all(['logs', 'shipped', 'aiComments', 'aiRatings', 'photoCounts', 'aiRequests'].map(function(k){ return link.once(k); })), 20000)
         .then(function(v){ _v = v; return (v[0] || v[1]) ? withTimeout(link.set(_ak, { from: String(prev), to: jf, at: Date.now(), build: DESK_BUILD,
             logs: v[0] || null, shipped: v[1] || null, aiComments: v[2] || null, aiRatings: v[3] || null, photoCounts: v[4] || null }), 20000) : null; })
-        /* desk-p94b (12/6, hotfix on p94 = field-log desk-p112's one change): logs and aiRequests cleared 20 children per write
-           (Firebase refuses a write that triggers more than 1,000 functions; RF Sumter -> Colleton, 210 logs, 14 tries failed) */
+        /* desk-p112 (12/6, RF Sumter -> Colleton, 210 logs): one set('logs', null) fires every per-log function at once and
+           Firebase refuses a write that triggers more than 1,000 (14 tries failed 3:17-3:56 PM). logs and aiRequests are
+           cleared 20 children per write, one write after another, as the office forced switch and the server hand-off do. */
         .then(function(){ return withTimeout(_clearBatched('logs', _v[0]).then(function(){ return _clearBatched('aiRequests', _v[5]); }), 120000); })
         .then(function(){ return withTimeout(Promise.all([link.set('logs', null), link.set('shipped', null), link.set('aiComments', null), link.set('aiRatings', null), link.set('aiRequests', null),
               link.update('', { photoCounts: {}, resetNonce: Date.now() })]), 20000); });
@@ -2301,13 +2326,14 @@ function parseDriveFile(buf){
     zip: getColIdx(h,['propertyzip','zip']), lat: getColIdx(h,['latitude','lat']), lng: getColIdx(h,['longitude','lng','long']), area: getColIdx(h,['area']),
     lu: getColIdx(h,['land use','landuse']),
     owner: getColIdx(h,['owner']), acres: getColIdx(h,['acres']), mv: getColIdx(h,['market value','marketvalue']),
+    av: getColIdx(h,['assessed value','assessedvalue']), pu: getColIdx(h,['property use','propertyuse']), vsrc: getColIdx(h,['value source']),   /* desk-p100 (25i) */
     acc: getColIdx(h,['accuracy']), accd: getColIdx(h,['accuracy detail']), bnote: getColIdx(h,['boundary note']), pmap: getColIdx(h,['parcel map']) };
   // OrderedBy / Client Ref are deliberately NOT read: a driver never sees who ordered a parcel.
   if (I.seq < 0) throw new Error('No Seq column in the drive file');
   var g = function(r,i){ return i>=0 && r[i]!=null ? String(r[i]).trim() : ''; };
   return raw.slice(1).map(function(r){ return { seq: g(r,I.seq), parcelId: g(r,I.pid), street: g(r,I.st), city: g(r,I.city), propState: g(r,I.ps),
     zip: g(r,I.zip), lat: g(r,I.lat), lng: g(r,I.lng), area: g(r,I.area), landUse: g(r,I.lu),
-    owner: g(r,I.owner), acres: g(r,I.acres), marketValue: g(r,I.mv), accuracy: g(r,I.acc), accuracyDetail: g(r,I.accd), boundaryNote: g(r,I.bnote), parcelMap: g(r,I.pmap) }; })
+    owner: g(r,I.owner), acres: g(r,I.acres), marketValue: g(r,I.mv), assessedValue: g(r,I.av), propertyUse: g(r,I.pu), valueSource: g(r,I.vsrc), accuracy: g(r,I.acc), accuracyDetail: g(r,I.accd), boundaryNote: g(r,I.bnote), parcelMap: g(r,I.pmap) }; })
     .filter(function(r){ return r.seq && r.seq !== 'SEQ'; });
 }
 var _ABBR_REV = { SC:'South Carolina', OH:'Ohio', KY:'Kentucky', FL:'Florida', GA:'Georgia',
@@ -2388,6 +2414,7 @@ async function openFolder(handle){
   var seqs = parseDriveFile(await (await xlsx.getFile()).arrayBuffer());
   await DB.put('kv', 'dirHandle', handle);
   await startDay(jobFromBucket(bucket), seqs);
+  try { window._markOwnPick && window._markOwnPick(bucket, 'folder'); } catch (e) {}
   if (bnd) { try { await storeBounds(bucket, JSON.parse(await (await bnd.getFile()).text())); } catch (e) { console.warn('boundaries not read', e); } }
   // reading the bytes now brings an online-only Dropbox file down while there is signal
   if (rds && ROUTE_MODULE) storeRoads(bucket, rds.getFile().then(function(f){ return f.arrayBuffer(); }).then(function(b){ return new Blob([b], { type: 'application/json' }); }));
@@ -2430,9 +2457,9 @@ function indexRows(){
   _rebuildGroups();   /* desk-p55: batches come ONLY from the server's one-property stamp (see ONE PROPERTY above) */
   if (state.job) loadBounds(state.job.bucket);
 }
-var _sameAddr = {}, _grpPin = {}, _grpSig = '';
+var _sameAddr = {}, _grpPin = {}, _grpSig = '', _manOf = {};   /* desk-p102: _manOf[seq] = in a batch the driver made (BATCH button) */
 /* desk-p83 (Dustin 11/6): the confirmed condo complex a row's batch is (server: condocomplex.js), or null */
-function _cxOfRow(r){ return (r && Bnd.cxOf && Bnd.cxOf[_normPid(r.parcelId)]) || null; }
+function _cxOfRow(r){ if (r && _manOf[String(parseInt(r.seq, 10))]) return null; return (r && Bnd.cxOf && Bnd.cxOf[_normPid(r.parcelId)]) || null; }
 /* the complex shot list (Dustin 11/6): the same for a tower or a 20-building complex; never per building or per unit */
 function _cxCardHtml(r, members){
   var c = _cxOfRow(r); if (!c) return '';
@@ -2443,7 +2470,7 @@ function _cxCardHtml(r, members){
 }
 /* desk-p84 (Dustin 11/7): the batch's kind from the server (batchkinds.js): { kind, shots, label, n }, or null.
    shots 'each' = ONE STOP, EACH PARCEL ITS OWN FRAME (same-owner lots, townhouse / attached rows, mobile home parks) */
-function _bkOfRow(r){ return (r && Bnd.bkOf && Bnd.bkOf[_normPid(r.parcelId)]) || null; }
+function _bkOfRow(r){ if (r && _manOf[String(parseInt(r.seq, 10))]) return null; return (r && Bnd.bkOf && Bnd.bkOf[_normPid(r.parcelId)]) || null; }
 function _bkEach(r){ var b = _bkOfRow(r); return !!(b && b.shots === 'each' && !_cxOfRow(r)); }
 /* the shot list per kind, in the condo card's plain words. Never one shared set: every parcel gets its own frame */
 var _BK_SHOTS = {
@@ -2459,22 +2486,36 @@ function _bkCardHtml(r, members){
     '<ol class="cxshots">' + shots.map(function(t){ return '<li>' + t + '</li>'; }).join('') + '<li><b>STOP</b> after the last one</li></ol>';
 }
 function sameAddrSeqs(seq){ return _sameAddr[String(parseInt(seq, 10))] || null; }
+function _basePid(v){ return _normPid(String(v || '').replace(/\s*#\d+\s*$/, '')); }
+function _oneParcel(pids){ var b = null; for (var i = 0; i < pids.length; i++) { var x = _basePid(pids[i]); if (!x) return false; if (b === null) b = x; else if (x !== b) return false; } return b !== null; }
+window._deskOneParcel = _oneParcel;   /* test only */
 /* rows that share one stamped group (Bnd.groupOf: parcel -> the pin parcel) form a batch; returns true when it changed */
 function _rebuildGroups(){
   var by = {}, out = {}, pin = {};
   if (state.job && Bnd.bucket === state.job.bucket && Bnd.grouped) {
-    state.seqs.forEach(function(r){ var g = Bnd.groupOf[_normPid(r.parcelId)]; if (g) (by[g] = by[g] || []).push(r); });
+    /* desk-p110: keyed by the stamp AND the parcel, so a stamp across different parcels splits into its same-parcel parts */
+    state.seqs.forEach(function(r){ var g = Bnd.groupOf[_normPid(r.parcelId)]; if (g) { var kk = g + '|' + _basePid(r.parcelId); (by[kk] = by[kk] || []).push(r); } });
   }
-  Object.keys(by).forEach(function(g){
-    var rows = by[g]; if (rows.length < 2) return;
+  Object.keys(by).forEach(function(kk){
+    var g = kk.split('|')[0], rows = by[kk]; if (rows.length < 2) return;
+    /* desk-p110 (Dustin 11/28, Montgomery 788/789): different parcels never share a pin or an auto-batch, however close.
+       A stamped batch counts ONLY when every row is the same parcel ("<pid> #2"); anything else is the driver's BATCH button */
+    if (!_oneParcel(rows.map(function(r){ return r.parcelId; }))) return;
     var l = rows.map(function(r){ return String(parseInt(r.seq, 10)); }).sort(function(a, b){ return parseInt(a, 10) - parseInt(b, 10); });
     var ps = rows.filter(function(r){ return _normPid(r.parcelId) === g; }).map(function(r){ return String(parseInt(r.seq, 10)); })
       .sort(function(a, b){ return parseInt(a, 10) - parseInt(b, 10); });
     var p = ps.length ? ps[0] : l[0];
     l.forEach(function(sq){ out[sq] = l; pin[sq] = p; });
   });
-  _sameAddr = out; _grpPin = pin;
-  var sig = Object.keys(pin).sort().map(function(k){ return k + '>' + pin[k]; }).join(',');
+  /* desk-p102 (fix list 25l): a batch the driver made with the BATCH button wins over the stamped one for its members */
+  var man = {}; try { _bList().forEach(function(l0){
+    var l = l0.map(function(x){ return String(parseInt(x, 10)); }).filter(function(x){ return !!_rowFor(x); }).sort(function(a, b){ return parseInt(a, 10) - parseInt(b, 10); });
+    if (l.length < 2) return;
+    l.forEach(function(sq){ var old = out[sq]; if (old) old.forEach(function(o){ if (out[o]) out[o] = out[o].filter(function(y){ return y !== sq; }); }); });
+    l.forEach(function(sq){ out[sq] = l; pin[sq] = l[0]; man[sq] = 1; }); }); } catch (e) {}
+  Object.keys(out).forEach(function(sq){ if (!man[sq] && out[sq].length < 2) { delete out[sq]; delete pin[sq]; } else if (!man[sq] && out[sq].indexOf(pin[sq]) < 0) { var np = out[sq][0]; out[sq].forEach(function(o){ pin[o] = np; }); } });
+  _sameAddr = out; _grpPin = pin; _manOf = man;
+  var sig = Object.keys(pin).sort().map(function(k){ return k + '>' + pin[k] + (man[k] ? 'm' : ''); }).join(',');
   var changed = sig !== _grpSig; _grpSig = sig; return changed;
 }
 // ── PARCEL OUTLINES (offline): <bucket>.boundaries.geojson, keyed by PARCEL ID ──
@@ -2745,19 +2786,20 @@ function renderCard(){
   }
   ai += tail;
   var locked = !!l.shipped;
-  c.innerHTML = '<div class="cardhead"><div class="cardtxt">' +
+  c.innerHTML = _bPickHtml() + '<div class="cardhead"><div class="cardtxt">' +
       // ONE TOP LINE (Dustin 10/12): SEQ · the status/camera chip (only when it says something) · AREA, right-aligned
       // SEQ wears its status color, same as its map pin (Dustin 10/12: option C) — the card's green ring = camera here
       '<div class="seqline seqtop toprow"><span class="seqbig seqpill ' + S + (String(seq).length >= 4 ? ' s4' : '') + (locked ? ' shipped' : '') +
         '" title="' + esc(ST_LABEL[S] + (locked ? ' · shipped' : '') + (String(seq) === _cameraSeq ? ' · camera here' : '')) + '">SEQ ' + esc(seq) + '</span>' +
       (area !== '--' ? '<span class="areabig" title="Area rating for this parcel">AREA <b>' + area + '</b></span>' : '') + '</div>' +
-      '<button class="aerbtn aerfloat" id="card-aer" title="Open this parcel\'s aerial, large (A)">▣ Aerial <kbd>A</kbd></button>' + '<div class="addr">' + esc(r.street || '(no address)') + '</div>' + (r.city || r.zip ? '<div class="city">' + esc([r.city, r.zip].filter(Boolean).join(' ')) + '</div>' : '') +
-      '<div class="pid">' + esc(r.parcelId) + (r.landUse ? ' · ' + esc(r.landUse) : '') + ' · photos ' + pc + (shot > pc ? ' of ' + shot : '') + '</div>' +
-      (sameAddrSeqs(seq) ? (_cxOfRow(r) ? _cxCardHtml(r, sameAddrSeqs(seq)) : _bkEach(r) ? _bkCardHtml(r, sameAddrSeqs(seq)) : '<div class="multi">ONE PROPERTY · one stop, a BATCH · each seq its own client row</div>') + '<div>' +
+      '<div class="addr">' + esc(r.street || '(no address)') + '</div>' + (r.city || r.zip ? '<div class="city">' + esc([r.city, r.zip].filter(Boolean).join(' ')) + '</div>' : '') +
+      '<div class="pid">' + esc(r.parcelId) + ' · photos ' + pc + (shot > pc ? ' of ' + shot : '') + '</div>' +
+      (sameAddrSeqs(seq) ? (_manOf[String(parseInt(seq, 10))] ? '<div class="multi bman">BATCH · one stop, one set of photos · ' + sameAddrSeqs(seq).length + ' seqs, each its own client row <button class="bunb" id="b-unbatch" title="Take this batch apart: each seq back to its own stop">Unbatch</button></div>' : _cxOfRow(r) ? _cxCardHtml(r, sameAddrSeqs(seq)) : _bkEach(r) ? _bkCardHtml(r, sameAddrSeqs(seq)) : '<div class="multi">ONE PROPERTY · one stop, a BATCH · each seq its own client row</div>') + '<div>' +
         sameAddrSeqs(seq).map(function(x){ var sx = displayStatus(x); return '<button class="gmem' + (String(x) === String(seq) ? ' on' : '') + '" data-seq="' + esc(x) + '"><span class="dot ' + sx + '"></span>' + esc(x) + ' · ' + ST_LABEL[sx] + '</button>'; }).join('') + '</div>' : '') +
+      _valuesHtml(r) +
       (pinWarn(r) ? '<div class="warnchip">⚠ Pin may be off: ' + esc(pinWarn(r)) + '</div>' : '') +
     '</div></div>' +
-    '<div class="navbtns">' + _cardActionHtml(seq) + '</div>' +
+    '<div class="navbtns">' + _cardActionHtml(seq) + _appNvfrBtn(seq, l, locked) + '</div>' +
     '<div class="acts">' +
       (seqStatus(l, seq) === 'incomplete' && !locked && String(seq) !== String(_camOpen) ? '<button class="act" id="b-close" title="Close it: the photos are good"><span>✓ Close</span></button>' : '') +
       ((pc > 0 || shot > 0) ? '<button class="act" id="b-reopen"' + (locked ? ' disabled' : '') + ' title="Reopen: set today\'s photos aside and put it back on the drive list"><span>↺ Reopen</span></button>' : '') +
@@ -2773,15 +2815,17 @@ function renderCard(){
   // FLAG IS OFF THE CARD too (Dustin 10/21: "we can eliminate the flag button"); the F key with it.
   // An older log that carries flagged still shows its ★ in the list.
   if ($('b-close')) $('b-close').onclick = actCloseHere;
-  var _nb = ($('b-reopen') ? 1 : 0) + ($('b-close') ? 1 : 0) + ($('b-lock') ? 1 : 0) + ($('b-nvfr') ? 1 : 0), _acts = c.querySelector('.acts');
+  var _nb = ($('b-reopen') ? 1 : 0) + ($('b-close') ? 1 : 0) + ($('b-lock') && !_manB.on ? 1 : 0), _acts = c.querySelector('.acts');
   if ($('b-lock')) $('b-lock').onclick = function(){ _appTapLock(seq); };   /* desk-p66 */
+  c.classList.toggle('bpicking', !!_manB.on); _bPickWire(); if ($('b-unbatch')) $('b-unbatch').onclick = function(){ _bUnbatch(seq); };   /* desk-p102 */
   if ($('b-nvfr')) $('b-nvfr').onclick = function(){ _appNvfr(seq); };
   if ($('b-reopen')) $('b-reopen').onclick = actReopen;
   if (_acts) { if (!_nb) _acts.style.display = 'none'; else _acts.style.setProperty('grid-template-columns', 'repeat(' + _nb + ',minmax(0,1fr))', 'important'); }
   if (_np.seq && String(_np.seq) !== String(seq)) renderNpPanel();   // selection moved: the panel closes
-  $('card-aer').onclick = function(){ openAerial(); };
+  /* desk-p100 (25i): the Aerial button is off the card (he drives on a full aerial); the A key still opens it */
   c.querySelectorAll('.gmem').forEach(function(b){ b.onclick = function(){ select(b.getAttribute('data-seq'), { pan: false }); }; });   // same-address members
   if ($('card-route')) $('card-route').onclick = function(){ _cardAction.press(seq, 'click'); };
+  var _nav = c.querySelector('.navbtns'); if (_nav) { var _nn = _nav.children.length; if (!_nn) _nav.style.display = 'none'; else _nav.style.setProperty('grid-template-columns', 'repeat(' + _nn + ',minmax(0,1fr))', 'important'); }
   // the card may shrink to fit the pane, but never below its header + the three driver buttons
   try { var hd = c.querySelector('.cardhead'), ac = c.querySelector('.acts'), cs = getComputedStyle(c);
     c.style.minHeight = Math.ceil(hd.offsetHeight + ac.offsetHeight + parseFloat(cs.paddingTop) + parseFloat(cs.paddingBottom) + parseFloat(getComputedStyle(ac).marginTop) + 2) + 'px'; } catch (e) {}
@@ -2789,11 +2833,19 @@ function renderCard(){
   function why(t){ return '<div class="ai-why">' + esc(t || '') + '</div>'; }
 }
 // small facts from the drive file (never OrderedBy / Client Ref)
+/* desk-p100 (25i, Dustin 11/25: "values and land use code specifically would be nice to always see"): one row, always on the
+   card, straight from the drive file's county columns. A blank cell says "not on file": never a guess, never a sum. */
+function _money(v){ var n = parseFloat(String(v == null ? '' : v).replace(/[$,\s]/g, '')); return isFinite(n) && n > 0 ? '$' + Math.round(n).toLocaleString('en-US') : ''; }
+function _valuesHtml(r){
+  var lu = String(r.landUse || '').trim(), pu = String(r.propertyUse || '').trim(), mv = _money(r.marketValue), av = _money(r.assessedValue);
+  var cell = function(k, v){ return '<div class="pv' + (v ? '' : ' none') + '"><span class="pvk">' + k + '</span><b>' + (v ? esc(v) : 'not on file') + '</b></div>'; };
+  return '<div class="pvals" title="' + esc('From the county record in the drive file' + (r.valueSource ? ' (' + r.valueSource + ')' : '')) + '">' +
+    cell('LAND USE', lu + (pu && pu !== lu ? ' · ' + pu : '')) + cell('MARKET', mv) + cell('ASSESSED', av) + '</div>';
+}
 function pinWarn(r){ return [r.accuracy, r.accuracyDetail, r.boundaryNote].map(function(x){ return String(x || '').trim(); }).filter(Boolean).join(' · '); }
 function detailsLine(r){
   var bits = [];
   if (r.acres !== '' && r.acres != null && isFinite(parseFloat(r.acres))) bits.push('Acres <b>' + parseFloat(r.acres).toFixed(2) + '</b>');
-  if (r.marketValue !== '' && isFinite(parseFloat(r.marketValue))) bits.push('Market value <b>$' + Math.round(parseFloat(r.marketValue)).toLocaleString('en-US') + '</b>');
   var h = bits.length ? '<div class="facts">' + bits.join(' · ') + '</div>' : '';
   if (r.owner) h += '<div class="owner">Owner: ' + esc(r.owner) + '</div>';
   // Parcel map link removed (Dustin 10/12: "its just a link to the same aerial we now have")
@@ -3280,6 +3332,9 @@ function renderOutlines(){
     outlineLayer.addLayer(L.polygon(r, { color: '#000', weight: 6, opacity: .45, fill: false, interactive: false }));      // dark halo: reads on Streets
     outlineLayer.addLayer(L.polygon(r, { color: '#FFD400', weight: 3, opacity: 1, fill: false, interactive: false })); }); });
 }
+/* desk-p99 (fix list 25h, Dustin 11/25: "the pin icons on the map not fitting ... 4 numbers"): a 4- or 5-digit seq gets a
+   class so its pin widens a little and the number tightens to fit (CSS block desk-p99 at the end of the page). */
+function pinDigits(seq){ var n = String(seq == null ? '' : seq).replace(/\D/g, '').length; return n >= 5 ? ' d4 d5' : n === 4 ? ' d4' : ''; }
 function buildMarkers(){
   Object.keys(markers).forEach(function(k){ map.removeLayer(markers[k]); }); markers = {}; _pinLabels = {};
   _stkClose(); _stkP0 = {}; _stk = { sig: '', clusters: [], of: {}, rep: {}, n: {} };
@@ -3288,9 +3343,9 @@ function buildMarkers(){
     var p = ll(r); if (!p) return; pts.push(p);
     var g = sameAddrSeqs(r.seq); if (g && pinKey(r.seq) !== String(r.seq)) return;   /* ONE PROPERTY: one pin per group, on the parcel holding the structure */
     /* desk-p52: the "+N" of a batch is now the live count badge (renderMapState), shared with stacked spots */
-    var m = L.marker(p, { icon: L.divIcon({ className: '', html: '<div class="pin pending"><span>' + esc(r.seq) + '</span></div>', iconSize: [0, 0] }), keyboard: false, title: 'SEQ ' + (g ? g.join(', ') : r.seq) + ' · ' + r.street });
+    var m = L.marker(p, { icon: L.divIcon({ className: '', html: '<div class="pin pending' + pinDigits(r.seq) + '"><span>' + esc(r.seq) + '</span></div>', iconSize: [0, 0] }), keyboard: false, title: 'SEQ ' + (g ? g.join(', ') : r.seq) + ' · ' + r.street });
     _stkP0[String(r.seq)] = map.project(p, 0);   /* zoom-0 pixels: any zoom is these x 2^z, so stacks cost no projection */
-    m.on('click', function(){ var k = String(r.seq); if ((_stk.n[k] || 0) >= 2 && _stk.rep[k] === k) { _stkOpenAt(k); return; } select(r.seq, { pan: false, from: 'map' }); _appTapPair(r.seq); });   /* desk-p74: a tap selects; a double tap locks on the camera (Kestrel app only) */
+    m.on('click', function(){ var k = String(r.seq); if (_bPickTap(r.seq)) return; if (_bPinTap(k)) return; if ((_stk.n[k] || 0) >= 2 && _stk.rep[k] === k) { _stkOpenAt(k); return; } select(r.seq, { pan: false, from: 'map' }); _appTapOne(r.seq); });   /* desk-p103 (25n): in the Kestrel app ONE tap on a pin selects AND locks it on the camera */
     // a quick second tap on a pin never zooms the map
     m.on('dblclick', function(e){ try { L.DomEvent.stop(e); if (e.originalEvent) L.DomEvent.stop(e.originalEvent); } catch (x) {} });
     m.bindTooltip(esc((g ? g.join(', ') : r.seq) + ' · ' + (r.street || '')), { direction: 'top', offset: [0, -44], className: 'plabel', opacity: 1 });
@@ -3323,7 +3378,7 @@ function renderMapState(){
     if (S === 'complete' && !_showDriven && !sel && !cam) { el.style.display = 'none'; return; }
     var _ship = gs.every(function(x){ var lx = state.logs[x]; return lx && lx.shipped; });
     var _infl = gs.some(function(x){ var lx = state.logs[x]; return lx && lx.closed && (_onPhone(x) > 0 || Number(lx.shotCount || 0) > Number((_photoCounts && _photoCounts[String(x)]) || 0)); });
-    var cls = 'pin ' + S + (_ship ? ' ship' : '') + (sel ? ' sel' : '') + (cam ? ' cam' : '') + (inGroup(seq, nx) ? ' next' : '') + (_infl ? ' inflight' : '');
+    var cls = 'pin ' + S + (_ship ? ' ship' : '') + (sel ? ' sel' : '') + (cam ? ' cam' : '') + (inGroup(seq, nx) ? ' next' : '') + (_infl ? ' inflight' : '') + pinDigits(seq);
     if (pin.className !== cls) pin.className = cls;
     m.setZIndexOffset(sel ? 2000 : cam ? 1500 : S === 'pending' ? 500 : 0);
     /* STACKED SPOT (desk-p52): how many parcels this pin stands for (a driven member only counts while it shows) */
@@ -3351,12 +3406,14 @@ function renderMapState(){
 // zoom is never touched: the driver zooming in splits a stack by itself. Display only: counts, best-next and the pace
 // still count every parcel on its own. Stacks are recomputed only when the shown pins or the zoom change (one pass of
 // x 2^z on zoom-0 pixels, no projection), so the map does not get slower.
-var STK_PX = 8, _stkP0 = {}, _stk = { sig: '', clusters: [], of: {}, rep: {}, n: {} }, _stkRedeemed = { bucket: null, rows: [] };
+var STK_PX = 8, STK_SPLIT_Z = 16, FAN_PX = 30, _stkP0 = {}, _stk = { sig: '', clusters: [], of: {}, rep: {}, n: {} }, _stkRedeemed = { bucket: null, rows: [] };
 var _stkView = { key: null, x: 0, y: 0, z: null, seqs: [] };
 function _stkCluster(shown){
   var z = map.getZoom(), sig = z + '|' + shown.join(',');
   if (sig === _stk.sig) return;
-  var sc = Math.pow(2, z), R = STK_PX, cells = {}, clusters = [], of = {};
+  var sc = Math.pow(2, z), R = z >= STK_SPLIT_Z ? 0 : STK_PX, cells = {}, clusters = [], of = {};   /* desk-p110: at street zoom no stacking across parcels */
+  if (!R) { for (var i0 = 0; i0 < shown.length; i0++) { var k0 = shown[i0], q0 = _stkP0[k0]; if (!q0) continue; var c0 = { x: q0.x * sc, y: q0.y * sc, m: [k0] }; clusters.push(c0); of[k0] = c0; }
+    _stk.sig = sig; _stk.clusters = clusters; _stk.of = of; _stk.z = z; return; }
   for (var i = 0; i < shown.length; i++) {
     var k = shown[i], p0 = _stkP0[k]; if (!p0) continue;
     var x = p0.x * sc, y = p0.y * sc, cx = Math.floor(x / R), cy = Math.floor(y / R), best = null, bd = R * R;
@@ -3379,6 +3436,7 @@ function _stkApply(shown, cnt, pk, els){
     n[r] = tot;
   });
   _stk.rep = rep; _stk.n = n;
+  _fanApart(shown, els, rep);
   shown.forEach(function(k){
     var el = els[k], top = rep[k] == null || rep[k] === k, d = top ? '' : 'none';
     if (el.style.display !== d) el.style.display = d;
@@ -3390,6 +3448,30 @@ function _stkApply(shown, cnt, pk, els){
   });
   if (_stkView.key) _stkRender();
 }
+/* desk-p110 (Dustin 11/28: "They need to not be set on top of each other pin-wise"): at street zoom, pins of different parcels
+   closer than one pin width (FAN_PX) step apart on a small ring around their spot, so every parcel shows its own pin. Display
+   only: the parcel's position, its outline and the camera's list are untouched. Below street zoom the stack badge stays. */
+function _fanApart(shown, els, rep){
+  var z = map.getZoom(), sc = Math.pow(2, z), on = z >= STK_SPLIT_Z, pts = [], cells = {}, i, j;
+  for (i = 0; i < shown.length; i++) { var k = shown[i], el = els[k]; if (!el) continue;
+    if (!on || (rep[k] != null && rep[k] !== k) || !_stkP0[k]) { if (el.style.marginLeft) { el.style.marginLeft = ''; el.style.marginTop = ''; } continue; }
+    pts.push({ k: k, el: el, x: _stkP0[k].x * sc, y: _stkP0[k].y * sc, g: -1 }); }
+  var groups = [];
+  for (i = 0; i < pts.length; i++) { var p = pts[i], cx = Math.floor(p.x / FAN_PX), cy = Math.floor(p.y / FAN_PX);
+    for (var dx = -1; dx <= 1 && p.g < 0; dx++) for (var dy = -1; dy <= 1 && p.g < 0; dy++) { var cl = cells[(cx + dx) + ':' + (cy + dy)]; if (!cl) continue;
+      for (j = 0; j < cl.length; j++) { var q = cl[j]; if ((q.x - p.x) * (q.x - p.x) + (q.y - p.y) * (q.y - p.y) < FAN_PX * FAN_PX) { p.g = q.g; break; } } }
+    if (p.g < 0) { p.g = groups.length; groups.push([]); }
+    groups[p.g].push(p); (cells[cx + ':' + cy] = cells[cx + ':' + cy] || []).push(p); }
+  pts.forEach(function(p){ var gm = groups[p.g];
+    if (gm.length < 2) { if (p.el.style.marginLeft) { p.el.style.marginLeft = ''; p.el.style.marginTop = ''; } return; }
+    gm.sort(function(a, b){ return parseInt(a.k, 10) - parseInt(b.k, 10); });
+    var mx = 0, my = 0; gm.forEach(function(q){ mx += q.x; my += q.y; }); mx /= gm.length; my /= gm.length;
+    var n = gm.length, rad = Math.max(FAN_PX * 0.6, FAN_PX * n / (2 * Math.PI)) , idx = gm.indexOf(p), a = -Math.PI / 2 + 2 * Math.PI * idx / n;
+    if (n === 2) a = idx === 0 ? Math.PI : 0;   /* two pins: side by side */
+    var tx = mx + rad * Math.cos(a), ty = my + rad * Math.sin(a), ml = Math.round(tx - p.x) + 'px', mt = Math.round(ty - p.y) + 'px';
+    if (p.el.style.marginLeft !== ml) p.el.style.marginLeft = ml; if (p.el.style.marginTop !== mt) p.el.style.marginTop = mt; });
+}
+window._deskFanApart = _fanApart;   /* test only */
 function _stkRedeemedAdd(r){
   var B = state.job && state.job.bucket; if (_stkRedeemed.bucket !== B) _stkRedeemed = { bucket: B, rows: [] };
   var p = ll(r); if (p) _stkRedeemed.rows.push({ seq: String(r.seq), street: r.street || '', p: p });
@@ -3436,7 +3518,7 @@ function _stkRender(){
     el.addEventListener('click', function(e){
       if (e.target.closest('.stk-x')) { _stkClose(); return; }
       var row = e.target.closest('.stk-row'); if (!row || !row.getAttribute('data-seq')) return;
-      var s = row.getAttribute('data-seq'); _stkClose(); select(s, { pan: false, from: 'map' }); _appTapPair(s);   // exactly a pin tap (desk-p74: a double tap locks on the camera, app only)
+      var s = row.getAttribute('data-seq'); _stkClose(); if (_bPickTap(s)) return; select(s, { pan: false, from: 'map' }); _appTapOne(s);   // exactly a pin tap (desk-p103, 25n: one tap locks on the camera, app only)
     });
     map.on('move', function(){ if (_stkView.key) _stkPlace(); });
     map.on('zoomstart', _stkClose);
@@ -4028,7 +4110,7 @@ function makeMinimizable(id, tabLabel){
   sp.addEventListener('dblclick', function(){ apply(0.25); try { localStorage.setItem('desk_split', '0.25'); } catch(x) {} });
 })();
 document.querySelectorAll('.stat').forEach(function(e){ e.onclick = function(){ setFilter(e.getAttribute('data-f')); }; });
-$('list').addEventListener('click', function(e){ var r = e.target.closest('.row'); if (r) { select(r.getAttribute('data-seq'), { pan: true }); _appTapPair(r.getAttribute('data-seq')); } });   /* desk-p74: a double tap locks on the camera (Kestrel app only) */
+$('list').addEventListener('click', function(e){ var r = e.target.closest('.row'); if (r && _bPickTap(r.getAttribute('data-seq'))) return; if (r) { select(r.getAttribute('data-seq'), { pan: true }); _appTapPair(r.getAttribute('data-seq')); } });   /* desk-p74: a double tap locks on the camera (Kestrel app only) */
 $('q').addEventListener('input', renderList); $('order').addEventListener('change', function(){ renderList(); $('list').scrollTop = 0; });   // a new order starts at its top (closest first)
 $('ship-btn').onclick = shipSession;
 $('gps-btn').onclick = function(){ gpsConnect(true); };
@@ -4386,6 +4468,170 @@ function loadRouteModule(){
 }
 
 // ════════════════════════════════════════════════════════════════════════════
+// 14b. BATCH BUTTON (desk-p102, fix list 25l, Dustin 11/25: "BATCH button on the map: select several seqs, the field card
+//   shows them all, one Lock locks the batch; double-tap a batched cluster opens it"). The driver's own batch, for when the
+//   stamped batches (one property on the aerial) miss one. ⧉ BATCH on the map turns picking on: each tap on a pin, a list
+//   row or a stacked-spot row adds or removes that seq (green ring), nothing is locked by a tap. The field card lists them;
+//   🔒 Lock batch (app) saves the batch and locks it on the camera as ONE batch (one set of photos, STOP closes every seq,
+//   each seq its own client row); Save batch keeps it without locking. Saved, it is one pin like any batch: a tap shows
+//   the card with every member and its one 🔒 Lock batch, a double tap opens the cluster list (every seq at that pin).
+//   Unbatch on the card takes it apart.
+//   Kept on this device for this county and day only (localStorage desk_manb:<bucket>); closed or shipped seqs can't join.
+// ════════════════════════════════════════════════════════════════════════════
+var _manB = { on: false, sel: [], key: '', list: [] };
+function _bKey(){ return state.job && state.job.bucket ? 'desk_manb:' + state.job.bucket : ''; }
+function _bList(){
+  var k = _bKey(); if (!k) return [];
+  if (_manB.key !== k) { _manB.key = k; _manB.list = [];
+    try { var o = JSON.parse(localStorage.getItem(k) || 'null'); if (o && o.day === _lhvDate() && Array.isArray(o.list)) _manB.list = o.list; } catch (e) {} }
+  return _manB.list;
+}
+function _bSave(){ var k = _bKey(); if (!k) return; try { localStorage.setItem(k, JSON.stringify({ day: _lhvDate(), list: _manB.list })); } catch (e) {} }
+function _bClosed(x){ var l = state.logs && state.logs[String(x)]; return !!(l && (l.closed || l.shipped)); }
+/* the open members of the driver's batch holding seq (2 or more), else null; stamped batches keep their own camera rules */
+function _bOpenOf(seq){
+  var k = String(parseInt(seq, 10)); if (!_manOf[k]) return null;
+  var g = (sameAddrSeqs(k) || []).filter(function(x){ return !_bClosed(x); });
+  return g.length > 1 ? g : null;
+}
+function _bRegroup(){ var ch = _rebuildGroups(); if (ch && map) buildMarkers(); try { publishMasterSeqs(); } catch (e) {} renderAll(); _bPaint(); }
+function _bSetOn(on){
+  _manB.on = !!on; if (!on) _manB.sel = [];
+  if (on) toast('BATCH: tap each seq that joins this stop', 2500);
+  renderAll(); _bPaint();
+}
+/* a tap while picking: add or remove the seq (a batched pin brings its whole batch). true = the tap was taken here */
+function _bPickTap(seq){
+  if (!_manB.on || seq == null) return false;
+  var k = String(parseInt(seq, 10)); if (!_rowFor(k)) return true;
+  var grp = sameAddrSeqs(k) || [k], i = _manB.sel.indexOf(k);
+  if (i >= 0) _manB.sel = _manB.sel.filter(function(x){ return grp.indexOf(x) < 0; });
+  else {
+    var add = grp.filter(function(x){ return !_bClosed(x) && _manB.sel.indexOf(x) < 0; });
+    if (!add.length) { toast('SEQ ' + k + ' is already closed: it can\'t join a batch', 2500); return true; }
+    _manB.sel = _manB.sel.concat(add);
+  }
+  _manB.sel.sort(function(a, b){ return parseInt(a, 10) - parseInt(b, 10); });
+  state.currentSeq = _manB.sel.length ? (i >= 0 ? _manB.sel[0] : k) : k;
+  renderAll(); _bPaint();
+  return true;
+}
+function _bPickHtml(){
+  if (!_manB.on) return '';
+  var n = _manB.sel.length;
+  var chips = _manB.sel.map(function(x){ var r = _rowFor(x); return '<button class="bchip" data-seq="' + esc(x) + '" title="Take ' + esc(x) + ' out"><b>' + esc(x) + '</b> ' + esc((r && r.street) || '') + ' ✕</button>'; }).join('');
+  return '<div class="bpick"><div class="bph">⧉ BATCH · ' + (n ? n + ' seq' + (n === 1 ? '' : 's') : 'tap the seqs on the map') + '</div>' +
+    (n ? '<div class="bchips">' + chips + '</div>' : '<div class="bpm">Tap each seq that is one stop. Tap again to take it out.</div>') +
+    '<div class="bpm">' + (n >= 2 ? (_appOn() ? 'START sends this batch to the camera.' : 'START saves the batch.') : 'Tap at least two seqs, then START.') + '</div>' +
+    '<div class="bpb"><button class="act bgo" id="b-bstart"' + (n >= 2 ? '' : ' disabled') + '><span>START</span></button>' +
+    '<button class="act" id="b-bx"><span>Cancel</span></button></div></div>';   /* desk-p109: START | Cancel on the batch card */
+}
+function _bPickWire(){
+  var c = $('card'); if (!c) return;
+  c.querySelectorAll('.bchip').forEach(function(b){ b.onclick = function(e){ e.stopPropagation(); var x = b.getAttribute('data-seq'); _manB.sel = _manB.sel.filter(function(y){ return y !== x; }); renderAll(); _bPaint(); }; });
+  if ($('b-bx')) $('b-bx').onclick = function(){ _bSetOn(false); };
+  if ($('b-bstart')) $('b-bstart').onclick = function(e){ if (e) e.stopPropagation(); _bStart(); };
+  if ($('b-bsave')) $('b-bsave').onclick = function(){ _bCommit(false); };
+  if ($('b-blk')) $('b-blk').onclick = function(){ _bCommit(true); };
+}
+/* save the picked seqs as one batch (members leave any batch they were in), then lock it on the camera if asked */
+function _bCommit(lock){
+  var sel = _manB.sel.filter(function(x){ return !_bClosed(x); }); if (sel.length < 2) { toast('Pick at least two seqs', 2000); return; }
+  var list = _bList().map(function(l){ return l.filter(function(x){ return sel.indexOf(String(x)) < 0; }); }).filter(function(l){ return l.length > 1; });
+  list.push(sel.slice()); _manB.list = list; _bSave();
+  _manB.on = false; _manB.sel = [];
+  _bRegroup(); state.currentSeq = sel[0];
+  try { link && link.set && link.set('deskBatches/' + _lhvDate() + '/' + Date.now(), { seqs: sel, by: 'BATCH button', build: DESK_BUILD, lock: !!lock }).catch(function(){}); } catch (e) {}
+  renderAll();
+  if (lock) _appTapLock(sel[0]); else toast('BATCH ' + sel.join(', ') + ' saved: one pin, one tap locks it', 3000);
+}
+/* desk-p109 (11/28, Dustin driving Montgomery: "it's batching exactly what I want, but it's not sending it to the camera ...
+   the batch needs ... a button by the cancel that says start"): START on the BATCH card = save the picked seqs as one batch
+   AND, in the Kestrel app, lock it on the camera as ONE batch (appLock carries every member; camera m275-beta61+ arms them
+   all, one set of photos, STOP closes every seq). Nothing goes to the camera before START. Laptop: START saves the batch. */
+function _bStart(){
+  var n = _manB.sel.filter(function(x){ return !_bClosed(x); }).length;
+  if (n < 2) { toast('Pick at least two seqs, then START', 2200); return; }
+  _bCommit(_appOn()); _bPaint();
+}
+function _bUnbatch(seq){
+  var k = String(parseInt(seq, 10));
+  _manB.list = _bList().filter(function(l){ return l.map(String).indexOf(k) < 0; }); _bSave();
+  _bRegroup(); toast('Unbatched: each seq is its own stop again', 2500);
+}
+/* the green ring on every picked pin (the icon's outer box: renderMapState owns the pin's own class) */
+function _bPaint(){
+  try { var ic = $('b-batch'); if (ic) { ic.classList.toggle('on', !!_manB.on); ic.setAttribute('aria-pressed', _manB.on ? 'true' : 'false'); } } catch (e) {}   /* desk-p105: the ⧉ icon lit while batching */
+  try { var on = {}; if (_manB.on) _manB.sel.forEach(function(x){ on[pinKey(x)] = 1; });
+    Object.keys(markers || {}).forEach(function(k){ var el = markers[k] && markers[k].getElement && markers[k].getElement(); if (el) el.classList.toggle('bpk', !!on[k]); });
+    document.querySelectorAll('#list .row').forEach(function(r){ r.classList.toggle('bpk', _manB.on && _manB.sel.indexOf(String(r.getAttribute('data-seq'))) >= 0); }); } catch (e) {}
+}
+/* a pin that is ONE batch and nothing else at that spot: one tap = the field card with every member AND (in the app) the
+   batch locked on the camera (desk-p103, 25n); a double tap (APP_DBL_MS) opens the cluster list (its 2nd tap never locks
+   again). A stack of different parcels keeps its one-tap list. */
+var _bTap2 = { k: null, at: 0 };
+function _bPinTap(k){
+  var c = _stk.of && _stk.of[k]; if (!sameAddrSeqs(k) || !c || c.m.length !== 1 || _stk.rep[k] !== k) return false;
+  var now = Date.now(), dbl = _bTap2.k === k && now - _bTap2.at <= APP_DBL_MS; _bTap2 = dbl ? { k: null, at: 0 } : { k: k, at: now };
+  if (dbl) _stkOpenAt(k); else { _stkClose(); select(k, { pan: false, from: 'map' }); _appTapOne(k); }
+  return true;
+}
+setInterval(function(){ if (_manB.on) _bPaint(); }, 700);
+/* desk-p104 (25l placement, Dustin 11/25: "can we just have a batch button on the computer so that even something you don't
+   see as a batch, I can batch?"): BATCH sits on the field card, Route | NVFR | Batch (it left the map buttons). Tap Batch =
+   picking on (card border and button turn green); the parcel on the card is the first member, so the pin he just locked
+   (one tap, 25n) starts the batch; every pin tapped now JOINS it (tap again to drop it); the card lists every seq. Tap
+   Batch again (Done) or 🔒 Lock batch to finish: Done saves the batch and, in the Kestrel app, locks it on the camera as
+   one stop; fewer than two seqs, Done just stops picking. Works on any parcels, laptop or app, no voice needed. */
+function _bCardBtn(){
+  var on = !!_manB.on;
+  return '<button class="aerbtn act bbtn' + (on ? ' on' : '') + '" id="b-batch" aria-pressed="' + (on ? 'true' : 'false') + '" title="' +
+    (on ? 'Done: save these seqs as one stop' + (_appOn() ? ' and lock it on the camera' : '') : 'BATCH: this parcel plus every pin you tap next is one stop, one set of photos') +
+    '"><span>' + (on ? '✓ Done (' + _manB.sel.length + ')' : '⧉ Batch') + '</span></button>';
+}
+function _bCardTap(seq){
+  if (!_manB.on) {
+    _manB.on = true; _manB.sel = [];
+    var k = seq == null ? null : String(parseInt(seq, 10));
+    if (k && _rowFor(k)) _manB.sel = (sameAddrSeqs(k) || [k]).map(String).filter(function(x){ return !_bClosed(x); })
+      .sort(function(a, b){ return parseInt(a, 10) - parseInt(b, 10); });
+    toast('BATCH on: tap each pin that joins this stop', 2500);
+    renderAll(); _bPaint(); return;
+  }
+  if (_manB.sel.filter(function(x){ return !_bClosed(x); }).length >= 2) _bCommit(_appOn()); else _bSetOn(false);
+}
+/* desk-p105 (Dustin 11/25, his setup, replaces the card button above: "an icon underneath the plus minus on the map ... I
+   click it, then that allows me to click multiple property numbers and it batches them together"): the ⧉ icon is a
+   Leaflet control directly UNDER the +/- (laptop and Kestrel app); Batch is off the field card. Tap ⧉ = batch mode on
+   (icon lit green); tap property numbers = they join (tap again = out); tap ⧉ again = the batch is saved (2 or more seqs;
+   fewer = batch mode off). No Lock/Save step: the saved batch is one pin and locks with one tap like any pin (25n). */
+function _bIconTap(){
+  if (!_manB.on) { _manB.on = true; _manB.sel = []; toast('BATCH on: tap each property number that joins', 2500); renderAll(); _bPaint(); return; }
+  var n = _manB.sel.filter(function(x){ return !_bClosed(x); }).length;
+  if (n >= 2) _bCommit(false); else { _bSetOn(false); if (n) toast('One seq is not a batch: batch mode off', 2500); }
+  _bPaint();
+}
+function _bMount(){
+  if ($('b-batch-ctl')) return true; if (!map || !window.L) return false;
+  var Ctl = L.Control.extend({ options: { position: 'topleft' }, onAdd: function(){
+    var d = L.DomUtil.create('div', 'leaflet-bar b-batch-ctl'); d.id = 'b-batch-ctl';
+    d.innerHTML = '<button type="button" id="b-batch" aria-pressed="false" title="BATCH: tap, then tap the property numbers that are one stop; tap again to save the batch"><span class="bbi">⧉</span></button>';
+    d.firstChild.addEventListener('click', function(e){ e.preventDefault(); e.stopPropagation(); _bIconTap(); });
+    L.DomEvent.disableClickPropagation(d); L.DomEvent.disableScrollPropagation(d); return d; } });
+  new Ctl().addTo(map); _bPlaceLaptop(); _bPaint(); return true;
+}
+/* laptop only: the map-button column sits under the +/-, so it moves down under the ⧉ icon (the app's column is top-right);
+   the icon takes the zoom buttons' own size */
+function _bPlaceLaptop(){
+  try { var mb = $('mapbtns'), d = $('b-batch-ctl'), mw = $('mapwrap'), b = $('b-batch'); if (!d || !mw || _inApp()) return;
+    var za = map.getContainer().querySelector('.leaflet-control-zoom a');
+    if (za && b && za.offsetWidth) { b.style.width = za.offsetWidth + 'px'; b.style.height = za.offsetHeight + 'px'; }
+    var y = Math.round(d.getBoundingClientRect().bottom - mw.getBoundingClientRect().top) + 8; if (mb && y > 8) mb.style.top = y + 'px'; } catch (e) {}
+}
+(function(){ var t = setInterval(function(){ if (_bMount()) clearInterval(t); }, 300);
+  window.addEventListener('resize', function(){ setTimeout(_bPlaceLaptop, 60); }); })();
+
+// ════════════════════════════════════════════════════════════════════════════
 // 15. KESTREL TAP-TO-LOCK (desk-p65, Dustin 11/2: "test the click and lock from the map, completely eliminating the
 //     need for user voice"). ONLY inside the Kestrel app (window.LSNative.app); a laptop never runs any of this.
 // desk-p74 (Dustin 11/2: "single click is also changing the camera, where it should be a double click locks it and calls
@@ -4433,11 +4679,34 @@ function _appTapPair(seq){
   if (dbl) { _appTapLock(s); return true; }
   return false;
 }
-/* a lock: the double tap above or the card's 🔒 Lock (never a single tap, never the camera following, never a key) */
+/* desk-p103 (fix list 25n, Dustin 11/25: "I want to single tap to lock things ... when I'm moving at a pace like I was
+   today, just those extra [taps]"): ONE tap on a map pin, a stacked-spot row or a batch pin LOCKS it on the camera (→ true).
+   Tapping another pin moves the lock (the camera's own rule: a lock with shots not STOPped is refused, as before). A quick
+   repeat tap on the same pin within APP_DBL_MS is swallowed, so a habit double tap still sends one lock. List rows and the
+   ribbon chips keep the double tap (_appTapPair). The card's 🔒 Lock stays. */
+var _appTap1 = { seq: null, at: 0 };
+/* desk-p108 (11/28, Dustin driving Montgomery: "change my Montgomery back to a double-click setup"): p103 REVERTED. A map pin,
+   a stacked-spot row or a batch pin is the same as a list row: one tap only SELECTS; a double tap (APP_DBL_MS) LOCKS. A batch
+   pin's double tap still opens its cluster list (_bPinTap), and the card's 🔒 Lock still locks the batch. */
+/* desk-p111 (11/29, Dustin after the Montgomery run: "I want to move back to single tap lock on the iPad"): p103 BACK for driver
+   DS. A map pin, a stacked-spot row or a batch pin LOCKS on ONE tap (-> true); a quick repeat tap on the same pin within
+   APP_DBL_MS is swallowed (no second lock), so a habit double tap still sends one lock. Every other driver keeps p108 (one tap
+   selects, a double tap locks). Batch Start/Cancel, the batch pin's double tap (opens its cluster) and list rows are unchanged. */
+function _appTapOne(seq){
+  if (DRIVER !== 'DS') return _appTapPair(seq);
+  if (!_appOn() || seq == null) return false;
+  var s = String(seq), now = Date.now(), rep = _appTap1.seq === s && now - _appTap1.at <= APP_DBL_MS;
+  _appTap1 = { seq: s, at: now };
+  if (rep) return false;
+  _appTapLock(s); return true;
+}
+/* a lock: a pin tap above, the double tap on a list row / ribbon chip, or the card's 🔒 Lock (never the camera following, never a key) */
 function _appTapLock(seq, opt){
   try {
     opt = opt || {};
     if (!_appOn() || !state.job) return null;
+    var _bo = opt.auto ? null : _bOpenOf(seq);   /* desk-p102 (25l): a batch the driver made: lock its first open seq + the rest as one batch */
+    if (_bo) seq = _bo[0];
     var r = _rowFor(seq); if (!r) return null;
     var id = 'L' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
     var addr = [r.street, r.city].filter(Boolean).join(', ');
@@ -4445,10 +4714,11 @@ function _appTapLock(seq, opt){
     var at = Math.max(Date.now(), (AppLock.lastAt || 0) + 1); AppLock.lastAt = at;
     var msg = { t: 'lock', seq: String(r.seq), parcelId: String(r.parcelId || ''), address: addr, at: at, id: id };
     if (opt.auto) msg.auto = true;   /* desk-p70: the camera takes an auto-lock only when nothing is locked there */
+    if (_bo && _bo.length > 1) msg.batch = _bo.slice();   /* desk-p102: camera m275-beta61 arms the batch at once (an older camera locks the first seq only) */
     try { Promise.resolve(window.LSNative.link.send(msg)).catch(function(){}); } catch (e) {}
-    try { if (link && link.set) link.set('appLock', { seq: msg.seq, parcelId: msg.parcelId, at: msg.at, id: id }).catch(function(){}); } catch (e) {}
+    try { if (link && link.set) link.set('appLock', Object.assign({ seq: msg.seq, parcelId: msg.parcelId, at: msg.at, id: id }, msg.batch ? { batch: msg.batch } : {})).catch(function(){}); } catch (e) {}
     AppLock.cur = { id: id, seq: msg.seq, addr: r.street || addr, at: msg.at, st: 'wait', auto: !!opt.auto };
-    if (!opt.auto) _appChip('wait', 'Locking SEQ ' + msg.seq + ' on the camera…');
+    if (!opt.auto) _appChip('wait', msg.batch ? 'Locking BATCH ' + msg.batch.join(', ') + ' on the camera…' : 'Locking SEQ ' + msg.seq + ' on the camera…');
     clearTimeout(AppLock.t);
     AppLock.t = setTimeout(function(){ var c = AppLock.cur; if (c && c.id === id && c.st === 'wait' && c.auto) { c.st = 'noack'; return; }
       if (c && c.id === id && c.st === 'wait') { c.st = 'noack'; _appChip('bad', 'Camera not connected: SEQ ' + c.seq + ' is not locked'); _appNote('no answer for SEQ ' + c.seq); } }, 3000);
@@ -4468,7 +4738,8 @@ function _appAckIn(a, via){
     else { AppLock.auto.quietUntil = Date.now() + 15000; delete AppLock.auto.block[String(c.seq)]; }
     _appNote('auto-lock SEQ ' + c.seq + ' ' + (a.ok ? 'taken' : 'refused: ' + a.why)); return;
   }
-  if (a.ok) _appChip('ok', 'Locked on camera: SEQ ' + (a.seq || c.seq) + ' · ' + (String(a.address || '').split(',')[0] || c.addr || '(no address)'));
+  if (a.ok && Array.isArray(a.batch) && a.batch.length > 1) _appChip('ok', 'Locked on camera: BATCH ' + a.batch.join(', ') + ' · ' + (String(a.address || '').split(',')[0] || c.addr || '(no address)'));
+  else if (a.ok) _appChip('ok', 'Locked on camera: SEQ ' + (a.seq || c.seq) + ' · ' + (String(a.address || '').split(',')[0] || c.addr || '(no address)'));
   else _appChip('bad', 'Camera did not lock SEQ ' + (a.seq || c.seq) + ': ' + (a.why || 'refused'));
   _appNote('answer SEQ ' + (a.seq || c.seq) + ' ' + (a.ok ? 'locked' : 'refused: ' + a.why) + ' (' + via + ')');
 }
@@ -4522,9 +4793,18 @@ function _appLinkIn(m){
 function _appCardActs(seq, l, pc, shot, locked){
   if (!_appOn()) return '';
   var h = '', closedPics = l.closed && (pc > 0 || shot > 0), mk = !!AppLock.nvfr[String(seq)];
-  if (!locked && !closedPics) h += '<button class="act" id="b-lock" title="Lock this parcel on the camera" aria-label="Lock on camera"><span>🔒 Lock</span></button>';
+  var _bo = _bOpenOf(seq);   /* desk-p102: a batch the driver made locks as one */
+  if (!locked && !closedPics) h += _bo ? '<button class="act" id="b-lock" title="Lock the whole batch on the camera: one set of photos, STOP closes every seq" aria-label="Lock batch on camera"><span>🔒 Lock batch (' + _bo.length + ')</span></button>'
+    : '<button class="act" id="b-lock" title="Lock this parcel on the camera" aria-label="Lock on camera"><span>🔒 Lock</span></button>';
+  return h;
+}
+/* desk-p100 (25i, Dustin 11/25: "add not visible from road and make it next to route so it's not a single stranded button"):
+   NVFR rides the Route row; Lock keeps the action row to itself. */
+function _appNvfrBtn(seq, l, locked){
+  if (!_appOn()) return '';
+  var h = '', mk = !!AppLock.nvfr[String(seq)];
   if (!locked && !l.closed)   /* a mark for the camera's STOP; never a close */
-    h += '<button class="act" id="b-nvfr" title="' + (mk ? 'Clear the NVFR mark' : 'Not visible from the road: mark it on the camera; STOP closes it with the photos') + '"><span>' + (mk ? 'NVFR ✓' : 'NVFR') + '</span></button>';
+    h += '<button class="aerbtn act nvbtn' + (mk ? ' on' : '') + '" id="b-nvfr" title="' + (mk ? 'Clear the NVFR mark' : 'Not visible from the road: mark it on the camera; STOP closes it with the photos') + '"><span>' + (mk ? 'NVFR ✓' : 'NVFR') + '</span></button>';
   return h;
 }
 /* NVFR from the card (Dustin 11/2: "i dont want to close parcels with no photos nvfr though"): a MARK on the parcel the
@@ -4754,6 +5034,7 @@ function _appEdges(){
       bits.push(e ? '🏁 ' + (e.label || 'Day end') : '⏱ Today');
       if (i && i.until != null) bits.push('work until ' + _dpHm(i.until));
       if (i) bits.push(i.left + ' left');
+      var _lp = _dpLivePace(), _lpv = _lp.now || _lp.today; if (_lpv) bits.push(_lpv.toFixed(1) + '/hr');   /* desk-p101 (25m): the pace on the card's own line */
       if (i && e && i.toEnd) bits.push(Math.round(i.toEnd) + ' min to end');
       var t = bits.join(' · '); if (d.querySelector('.kd-t').textContent !== t) d.querySelector('.kd-t').textContent = t;
     }
@@ -4934,6 +5215,13 @@ function _dpPace(){
   if (active < 20 * 60000) return null;   // under 20 working minutes is not a pace yet (a burst of closes reads as thousands an hour)
   return (ts.length - 1) / (active / 3600000);
 }
+/* desk-p101 (25m): today's measured pace for the ⏱ card: { now: last active hour /hr, today: all day /hr, n: closes } */
+function _dpLivePace(){
+  var day = _lhvDate(), ts = [];
+  Object.keys(state.logs || {}).forEach(function(k){ var l = state.logs[k], t = l && l.closed && String(l.driveDate || day) === day ? Number(l.closedAt || 0) : 0; if (t > 0) ts.push(t); });
+  ts.sort(function(a, b){ return a - b; });
+  return { now: _vcRecentPace(ts), today: _dpPace(), n: ts.length };
+}
 function _dpFrom(){
   if (Gps && Gps.pos && Date.now() - (Gps.fixAt || 0) < 5 * 60000) return Gps.pos;
   var c = _cameraSeq && _rowFor(_cameraSeq), p = c && ll(c); return p || null;
@@ -4995,10 +5283,14 @@ function _dpRenderBox(){
   // ON PACE? (Dustin 10/21: "and if you are moving at the rate you think you are") — the rate needed to finish
   // what is left before work-until (less the drive to the end point) vs today's own rate. Never red: amber at worst.
   var pl = '';
+  /* desk-p101 (fix list 25m, Dustin 11/25: "for a pace card, it should have the pace on it"): the ACTUAL pace, measured
+     from today's closes, always shown. Now = the last hour of active closing (_vcRecentPace: a gap over 20 min left
+     out); today = first close to now (_dpPace). Measured only, never a target. */
+  var lp = _dpLivePace();
+  pl += lp.now || lp.today ? '<br>Pace now: <b>' + (lp.now ? lp.now.toFixed(1) : '--') + '</b>/hr' + (lp.today ? ' · today <b>' + lp.today.toFixed(1) + '</b>/hr' : '') + ' <span class="m">(' + lp.n + ' closes)</span>'
+    : '<br><span class="m">Pace: shows after 20 minutes of closes today</span>';
   if (window.__vcPaceOn && i && i.until != null) {
     var nowD = new Date(), hrsLeft = Math.max(0, (i.until - (nowD.getHours() * 60 + nowD.getMinutes()) - (i.toEnd || 0)) / 60), need = hrsLeft > 0 ? i.left / hrsLeft : null;
-    if (i.pace) pl += '<br>Pace today: <b>' + i.pace.toFixed(1) + '</b>/hr';
-    else pl += '<br><span class="m">Pace today: after 20 minutes of closes</span>';
     if (hrsLeft < 0.25) { if (i.left) pl += '<br><span class="m">Work-until time has passed: ' + i.left + ' left for tomorrow</span>'; }   // no "need 557/hr" at quitting time
     else {
       if (need != null && i.left) pl += ' · need <b>' + need.toFixed(1) + '</b>/hr to finish';
@@ -5132,7 +5424,8 @@ if (Q.get('test') === '1') { try { var _h2 = $('here-btn2'); _h2.style.display =
 // DESK ERRORS REACH THE SERVER (10/18): a laptop error was invisible from here. Capped per load.
 (function(){ var n = 0; var send = function(msg){ try { if (n++ < 20 && window.link && _linkUp()) link.set('deskErr/' + Date.now(), { msg: String(msg).slice(0, 300), build: DESK_BUILD }).catch(function(){}); } catch (e) {} };
   window.addEventListener('error', function(e){ send((e.message || 'error') + ' @' + (e.lineno || '?')); });
-  window.addEventListener('unhandledrejection', function(e){ send('promise: ' + ((e.reason && (e.reason.message || e.reason)) || '?')); }); })();
+  window.addEventListener('unhandledrejection', function(e){ var m = String((e.reason && (e.reason.message || e.reason)) || '?'); send('promise: ' + m);
+    if (/in-progress transaction|IndexedDB|database connection is closing/i.test(m)) { try { if (window.link && link.authKick) link.authKick(m); } catch (x) {} } }); })();
 // ── THE LAPTOP UPDATES ITSELF, ONLY WHEN IDLE (Dustin 10/20, fix list B4: "10 refreshes" on 10/19; a tab
 // left open overnight ran yesterday's code). Every 10 minutes, with signal, it reads build-desk.txt; a newer
 // build reloads the page ONLY when nothing is going on: no route running, no parcel open on the camera, and
@@ -5247,7 +5540,43 @@ function _noteShow(id, html, ms){ try { html = _devText(html); var el = $(id); i
    thing it waits for is an open parcel on the camera (a close must land on the county it was shot in), never longer than that
    parcel's own stale rule. The sheet: this laptop's saved copy, else the server's (signed in, or by the driver's key alone when the
    sign-in has lapsed). Everything keyed by seq on this page is emptied first (no old county's closes or ship stamps on new seqs). */
+/* desk-p95 (11/23, fix 23c: Dustin's iPad kept Lee after the server answered Montgomery): the "a county loaded today stays" rule now
+   holds only a county someone CHOSE today (the driver's own tap or folder, or the office's forced switch). A county the server's
+   day list opened by itself follows the server's next answer the same day. Remembered per device for the day (Eastern date). */
+window._markOwnPick = function(B, by){ try { localStorage.setItem('lhv_own_pick', JSON.stringify({ b: String(B || '').toUpperCase(), d: _lhvDate(), by: by || 'tap', at: Date.now() })); } catch (e) {} };
+window._ownPickToday = function(B){ try { var o = JSON.parse(localStorage.getItem('lhv_own_pick') || 'null'); return !!(o && o.b === String(B || '').toUpperCase() && o.d === _lhvDate()); } catch (e) { return false; } };
+window._countyPick = function(){ try { var o = JSON.parse(localStorage.getItem('lhv_own_pick') || 'null'); return (o && o.d === _lhvDate()) ? o : null; } catch (e) { return null; } };
 var _fsw = { want: null, at: 0, tries: 0 };
+/* desk-p97 (11/24, Dustin: "The rule itself is fine. It's telling me no ... there needs to be a I'm the boss override"): the
+   "a county loaded today stays" rule is the DEFAULT again (desk-p95 had narrowed it, desk-p96 let any session move past it).
+   THE OWNER OVERRIDE beats it: the office's Switch county or a chat on Dustin's word (server _switchCounty) writes
+   sessions/<DRIVER>/ownerSwitch {bucket, at, by} next to deskCmd and wakes the device. On this page's next check-in (page open,
+   wake, signal back, every minute) that county opens now, any hour, on or off the schedule, from the server copy if it is not
+   saved here. Same guards as the office switch (never mid-parcel). Used once: when the map is on it, the order is spent; a tap of
+   the driver's own made AFTER the order stands. Every driver's device. */
+window._ownerOrder = null;
+function _ownerSpent(){ try { return String(localStorage.getItem('desk_owner_done_at') || ''); } catch (e) { return ''; } }
+function _ownerLive(o){
+  if (!o || !o.bucket || !o.at || _ownerSpent() === String(o.at)) return false;
+  try { var p = JSON.parse(localStorage.getItem('lhv_own_pick') || 'null'); if (p && (p.by === 'tap' || p.by === 'folder') && Number(p.at || 0) > Number(o.at)) return false; } catch (e) {}
+  return true;
+}
+window._ownerOrderFor = function(B){ var o = window._ownerOrder; return !!(_ownerLive(o) && String(o.bucket).toUpperCase() === String(B || '').toUpperCase()); };
+window._ownerOrderIn = function(v){ try {
+    if (LOOK && Q.get('livetest') !== '1') return false;
+    window._ownerOrder = v || null; if (!_ownerLive(v)) return false;
+    var B = String(v.bucket).toUpperCase(); if (!/^[A-Z]{2}_[A-Z0-9_]+$/.test(B)) return false;
+    var spend = function(){ try { localStorage.setItem('desk_owner_done_at', String(v.at)); } catch (e) {} };
+    if (state.job && state.job.bucket === B && !$('start').offsetParent) { spend(); return false; }
+    if (_fsw.want === B) return true;
+    console.log('[desk] owner order: ' + B + (v.by ? ' (' + v.by + ')' : ''));
+    Promise.resolve(window.__deskForceSwitch(B, Number(v.at))).then(function(ok){ if (ok) spend(); }).catch(function(){});
+    return true;
+  } catch (e) { return false; } };
+window._ownerCheck = function(){ try {
+    if (!DRIVER || !window.firebase || !firebase.apps || !firebase.apps.length || !firebase.auth().currentUser) return Promise.resolve(false);
+    return withTimeout(firebase.database().ref('sessions/' + DRIVER + '/ownerSwitch').once('value'), 8000).then(function(sn){ return window._ownerOrderIn(sn.val()); }).catch(function(){ return false; });
+  } catch (e) { return Promise.resolve(false); } };
 async function _fswSheet(B){
   if (window._deskSwitchSheet) return window._deskSwitchSheet(B);   /* tests only (mock desk) */
   try { var s = await DB.get('kv', 'schedSheet:' + B); if (s && s.b64) return s; } catch (e) {}
@@ -5273,6 +5602,7 @@ window.__deskForceSwitch = async function(bucket, at){
   /* nothing keyed by seq crosses counties: the old county's closes, ship stamps, photo counts and camera seq go before the new list loads */
   _serverLogs = {}; _photoCountsRaw = {}; _shippedSeqs = {}; _cameraSeq = null; state.currentSeq = null; try { _rawClosed = {}; } catch (e) {}
   await startDay(jobFromBucket(B), seqs, { quiet: true });
+  try { window._markOwnPick(B, 'office'); } catch (e) {}
   try { var d = await DB.get('kv', 'day'); if (d && d.job && d.job.bucket === B) { d.sheetReadyAt = Number(s.readyAt || 0); await DB.put('kv', 'day', d); } } catch (e) {}
   _fsw.want = null; _fsw.tries = 0;
   /* the full kit, not just pins (The Funnel 11/20): the new county's imagery + streets packs start loading and copying now (add only;
@@ -5320,7 +5650,12 @@ async function deskAutoSheetApply(){
       if (keepSel && _rowIdx[String(parseInt(keepSel, 10))]) select(keepSel, { pan: false });
       _noteShow('sheet-note', '✓ New sheet loaded' + (add ? ' — ' + add + ' added' : '') + (gone ? (add ? ', ' : ' — ') + gone + ' off' : '') + '. Nothing to do.', 8000);
     }
-    var day = await DB.get('kv', 'day'); if (day && day.job && day.job.bucket === p.bucket) { day.sheetReadyAt = p.readyAt; await DB.put('kv', 'day', day); }
+    /* desk-p107 (11/28, Montgomery stale bar): an overnight sheet with the same parcels is still TODAY's sheet. The list stays as
+       it is (closes, startedAt, logs kept); only the job's date moves to today, so the "This list is from <yesterday>" bar clears. */
+    var _today = _lhvDate(), _dated = !(add || gone) && state.job && state.job.date !== _today;
+    if (_dated) state.job.date = _today;
+    var day = await DB.get('kv', 'day'); if (day && day.job && day.job.bucket === p.bucket) { day.sheetReadyAt = p.readyAt; if (_dated) day.job.date = _today; await DB.put('kv', 'day', day); }
+    if (_dated) { try { renderAll(); publishJob(); } catch (e) {} }
     _applyRedeemedNow(_autoSheet.rnLast, true);
     if (window._deskBoundsRefresh && !LOOK && !window._deskSheetFetch) window._deskBoundsRefresh(p.bucket, true);   /* desk-p58: the new sheet's outline file (one-property mark) */   // a redemption the new file does not have yet still stays off
   } catch (e) { console.warn('auto sheet apply', e); }
@@ -5491,7 +5826,10 @@ window.deskAutoSheet = deskAutoSheet; window._deskApplyRedeemedNow = _applyRedee
 
   async function refresh(){
     if (!ready() || navigator.onLine === false) return;
-    try { var r = await post(DAY_URL, {}); if (r && r.ok) { _sched = r; await DB.put('kv', 'sched', r); render(); await preload(); } } catch (e) {}
+    try { var r = await post(DAY_URL, {}); if (r && r.ok) { _sched = r; await DB.put('kv', 'sched', r); render(); await preload();
+      /* desk-p95: the server's answer changed under a county it had opened by itself: run the morning again now (same day), it
+         moves between parcels by the same guards (camera open, photos uploading, the 4 AM rule) */
+      try { var _c = curB(), _l = listFor(_lhvDate()); if (_c && _l.length && !_l.some(function(c){ return c.bucket === _c; }) && !window._ownPickToday(_c)) { _mornDone = ''; setTimeout(function(){ window._todayMorning(); }, 2000); } } catch (e) {} } } catch (e) {}
   }
   var _busyP = null;
   function preload(){ if (_busyP) return _busyP; _busyP = preload1().then(function(){ _busyP = null; }, function(){ _busyP = null; }); return _busyP; }
@@ -5556,6 +5894,7 @@ window.deskAutoSheet = deskAutoSheet; window._deskApplyRedeemedNow = _applyRedee
     var seqs = parseDriveFile(b64buf(s.b64).buffer); if (!seqs || !seqs.length) return false;
     var from = state.job ? niceCounty({ county: state.job.county }) : '';
     await startDay(jobFromBucket(B), seqs, { quiet: true });
+    if (why === 'tap' || why === 'session') { try { window._markOwnPick(B, why === 'tap' ? 'tap' : 'session'); } catch (e) {} }   /* desk-p96: a county the session (chat/office/server) moved to is a choice too: the list refresh never pulls it back */
     try { var d = await DB.get('kv', 'day'); if (d && d.job && d.job.bucket === B) { d.sheetReadyAt = Number(s.readyAt || 0); await DB.put('kv', 'day', d); } } catch (e) {}
     var c = ((_sched && _sched.today) || []).filter(function(x){ return x.bucket === B; })[0] || { bucket: B };
     _noteShow('sheet-note', (why === 'auto' && from ? esc(from) + ' done — now ' : 'Now ') + esc(niceCounty(c)) + '. ' + seqs.length.toLocaleString() + ' parcels, already on this laptop. Nothing to do.', 12000);
@@ -5595,7 +5934,8 @@ window.deskAutoSheet = deskAutoSheet; window._deskApplyRedeemedNow = _applyRedee
   // or a wiped laptop too). On every page open: a laptop with no county of its own signs in with the driver's key,
   // gets today's counties, saves them and opens one. A laptop still on a county that is not on today's schedule (and
   // was loaded on an earlier day) moves to today's. A county loaded today, or one that is on today's list, stays —
-  // the driver's own pick is never overridden. With no signal it opens today's county from what is saved here.
+  // the default. THE OWNER OVERRIDE beats it: an order from the office or a chat on Dustin's word opens its county the same day,
+  // any hour, on or off the schedule (desk-p97, Dustin 11/24). With no signal it opens today's county from what is saved here.
   async function signInEarly(){
     var key = null; try { key = localStorage.getItem('lhv_driver_key'); } catch (e) {}
     if (!key || MOCK || navigator.onLine === false) return;
@@ -5632,10 +5972,12 @@ window.deskAutoSheet = deskAutoSheet; window._deskApplyRedeemedNow = _applyRedee
         if (_who && _who !== 'DS' && DRIVER !== _who) { DRIVER = _who; try { localStorage.setItem('fieldlog_driver_id', _who); } catch (e) {} } }
       if (ready() && online) { try { var r = await post(DAY_URL, {}, 30000); if (r && r.ok) { _sched = r; await DB.put('kv', 'sched', r); render(); } } catch (e) {} }
       if (!_sched) { try { _sched = await DB.get('kv', 'sched'); } catch (e) {} }
+      if (ready() && DRIVER && window._ownerCheck && (await window._ownerCheck())) { _mornDone = today; return true; }   /* desk-p97: the owner order, before any list */
       var list = listFor(today);
       if (!list.length) return false;
       var cur = curB();
-      // a county loaded today, or one on today's list, stays: the driver's own pick is never overridden
+      // a county loaded today, or one on today's list, stays: the default (desk-p97, Dustin 11/24: "The rule itself is fine").
+      // THE OWNER OVERRIDE was read first, above (an order from the office or a chat on Dustin's word: see _ownerOrderIn)
       var _sessB = '';
       try { if (ready() && DRIVER && !LOOK) _sessB = String((await withTimeout(firebase.database().ref('sessions/' + DRIVER + '/jobFolder').once('value'), 8000)).val() || '').split('/').pop(); } catch (e) {}
       if (cur && (!_sessB || _sessB === cur) && (list.some(function(c){ return c.bucket === cur; }) || (state.job && state.job.date === today))) {
@@ -5644,9 +5986,10 @@ window.deskAutoSheet = deskAutoSheet; window._deskApplyRedeemedNow = _applyRedee
         _mornDone = today; preload(); return false; }
       if (cur && _sessB && _sessB !== cur) {   // the session moved to another county: open it once its sheet is saved (never mark done on a miss — audit #7)
         var _sc = list.concat((_sched && _sched.tomorrow) || []).filter(function(c){ return c.bucket === _sessB; })[0];
-        if (!_sc) return false;
-        if (!(await saved(_sessB)).sheet && ready() && online) await preloadOne(_sc, true);
-        if (!(await saved(_sessB)).sheet) return false;
+        if (_sc && !(await saved(_sessB)).sheet && ready() && online) await preloadOne(_sc, true);
+        if (!_sc || !(await saved(_sessB)).sheet) {   /* off the schedule or not saved here: the server's copy now ONLY on an owner order (desk-p97) */
+          if (!(window._ownerOrderFor && window._ownerOrderFor(_sessB))) return false;
+          var _okF = window.__deskForceSwitch ? await window.__deskForceSwitch(_sessB, Date.now()) : false; if (_okF) { _mornDone = today; preload(); } return _okF; }
         var _ok = await switchTo(_sessB, 'session'); if (_ok) { _mornDone = today; preload(); } return _ok;
       }
       // never move a laptop off a county with work still in flight (audit #6): photos uploading/held, or closes not shipped
@@ -5678,6 +6021,17 @@ window.deskAutoSheet = deskAutoSheet; window._deskApplyRedeemedNow = _applyRedee
   };
   // not only at page load (audit #2): a laptop left open overnight, waking from sleep, or getting signal back
   setInterval(function(){ if (_mornDone !== _lhvDate()) window._todayMorning(); }, 60000);
+  /* desk-p96 (11/24): the morning running once no longer pins the county for the day. Every minute and on wake, the session's
+     county is read; when a chat, the office or the server moved it, the map follows now (same guards: never mid-parcel, never
+     over this page's own unpublished pick) */
+  var _sessChk = function(){ try { if (LOOK || !ready() || !DRIVER || !state.job || !state.job.bucket || _mornBusy) return;
+    /* desk-p97: the owner order first (it beats the loaded-today rule); otherwise the session's county as before */
+    Promise.resolve(window._ownerCheck ? window._ownerCheck() : false).then(function(hit){ if (hit) return;
+    withTimeout(firebase.database().ref('sessions/' + DRIVER + '/jobFolder').once('value'), 8000).then(function(sn){
+      if (window._followSessionCounty) window._followSessionCounty(sn.val()); }).catch(function(){}); }).catch(function(){}); } catch (e) {} };
+  setInterval(_sessChk, 60000);
+  document.addEventListener('visibilitychange', function(){ if (!document.hidden) setTimeout(_sessChk, 3000); });
+  window.addEventListener('online', function(){ setTimeout(_sessChk, 6000); });
   window.addEventListener('online', function(){ if (_mornDone !== _lhvDate()) setTimeout(function(){ window._todayMorning(); }, 4000); });
   document.addEventListener('visibilitychange', function(){ if (!document.hidden && _mornDone !== _lhvDate()) setTimeout(function(){ window._todayMorning(); }, 2000); });
 
@@ -5823,6 +6177,96 @@ window.__micDiag = async function(){
   try { if (window.link && link.set) await link.set('deskDiag', out); else await firebase.database().ref('sessions/' + DRIVER + '/deskDiag').set(out); } catch (e) {}
 };
 </script>
+<style id="desk-p98">
+/* desk-p98 (11/25 drive notes, fix list 25d + 25e; Dustin: "I want lock to be a bigger button than route. And I want it to be kind
+   of bolded on the field cards so that it can be touched" / "properties that are highlighted are ringed in green ... on the parcel
+   on the map, and around the field log on the map, on the field card. ... the green is just a nice confirmation").
+   Last in the cascade on purpose. 25d: Lock takes its own full row on the card, first, taller than Route, bold; Route slims.
+   25e: the selected parcel wears GREEN everywhere it shows: its pin, its map label, the top chip, its list row and the card
+   (this replaces the 10/18 "selected = blue ring, no green": green now means the parcel in hand, selected or on the camera). */
+html body #log #card .acts #b-lock{grid-column:1/-1;order:-1;min-height:60px!important;font:800 var(--fs-xl) var(--sans)!important;letter-spacing:.04em;
+  background:#2ecc8a!important;color:#06140d!important;border:2px solid #7df0bd!important;border-radius:12px!important;box-shadow:0 4px 14px rgba(46,204,138,.28)}
+html body #log #card .acts #b-lock span{font-weight:800}
+html body #log #card .acts #b-lock:active{transform:scale(.98)}
+html body #log #card .navbtns .aerbtn{min-height:38px!important;height:auto;font-size:var(--fs-sm)!important;font-weight:600!important}
+@media (any-pointer:coarse){ html body #log #card .acts #b-lock{min-height:64px!important} html body #log #card .navbtns .aerbtn{min-height:40px!important} }
+html body #log #card:has(.cardhead){border:2.5px solid #2ecc8a!important;box-shadow:0 0 0 3px rgba(46,204,138,.22),0 0 18px rgba(46,204,138,.18)}
+html body .pin.sel{border-color:#2ecc8a!important;box-shadow:0 0 0 3px #0b0e14,0 0 0 6px #2ecc8a,0 2px 10px #000!important}
+html body .leaflet-tooltip.plabel.sel{border-color:#2ecc8a!important;box-shadow:0 0 0 1.5px #2ecc8a,0 2px 8px #000}
+html body #addrbanner .blk.sel,html body #addrbanner .blk.cam.sel{border-color:#2ecc8a!important;box-shadow:0 0 0 2px rgba(46,204,138,.35),0 3px 12px rgba(0,0,0,.55)!important}
+html body #list .row.sel{border-color:#2ecc8a!important;box-shadow:inset 4px 0 0 #2ecc8a}
+</style>
+<style id="desk-p99">
+/* desk-p99 (fix list 25h): pins fit 4-digit seqs (1174, 1185, 1191 spilled past the pin). A d4 pin is a few px wider at every
+   zoom and its number is a touch smaller and tighter; still bold, still readable. Same corner-anchored geometry: margin-top =
+   -size so the point stays on the parcel. 3-digit pins are unchanged. Selected (green ring) pins scale from these sizes. */
+html body .pin.d4{width:36px;height:36px;margin:-36px 0 0 0}
+html body .pin.d4>span{font-size:10.5px;letter-spacing:-.04em;font-variant-numeric:tabular-nums;white-space:nowrap}
+html body .zmid .pin.d4{width:29px;height:29px;margin:-29px 0 0 0}
+html body .zmid .pin.d4>span{font-size:8.5px;letter-spacing:-.05em}
+html body .zmid .pin.d4.sel{width:31px;height:31px;margin:-31px 0 0 0}
+html body .zmid .pin.d4.sel>span{font-size:9.5px}
+html body .zclose .pin.d4{width:37px;height:37px;margin:-37px 0 0 0}
+html body .zclose .pin.d4>span{font-size:11px;letter-spacing:-.04em}
+html body .zclose .pin.d4.sel{width:37px;height:37px;margin:-37px 0 0 0}
+html body .zlo .pin.d4{width:12px;height:12px;margin:-12px 0 0 0}
+html body .zlo .pin.d4>span{font-size:0}
+html body .zlo .pin.d4.sel{width:28px;height:28px;margin:-28px 0 0 0}
+html body .zlo .pin.d4.sel>span{font-size:8.5px}
+html body .pin.d5>span{font-size:8.5px!important;letter-spacing:-.06em}
+html body .zlo .pin.d5:not(.sel)>span{font-size:0!important}
+/* Kestrel (iPad + phone): the kit's number face runs wider than the desk's; a half-pixel less keeps it off the rim */
+html.lskit body .pin.d4>span{font-size:10px}
+html.lskit body .zclose .pin.d4>span{font-size:10.5px}
+html.lskit body .zmid .pin.d4>span{font-size:8px}
+html.lskit body .zmid .pin.d4.sel>span{font-size:9px}
+</style>
+<style id="desk-p100">
+/* desk-p100 (fix list 25i, Dustin 11/25): NVFR beside Route on one row; no Aerial button on the card; the parcel's values and
+   land use always on the card (from the drive file; "not on file" when the county file has none). Lock and the green ring stay. */
+html body #log #card .navbtns .nvbtn{min-height:38px!important;justify-content:center;font:700 var(--fs-sm) var(--sans)!important;color:#ffd27a;border-color:#7a6326}
+html body #log #card .navbtns .nvbtn.on{background:#3a2f10;border-color:#ffd27a;color:#fff}
+@media (any-pointer:coarse){ html body #log #card .navbtns .nvbtn{min-height:40px!important} }
+html body #log #card .pvals{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:4px;margin-top:6px}
+html body #log #card .pvals .pv:first-child{grid-column:1/-1;display:flex;align-items:baseline;gap:8px}
+html body #log #card .pvals .pv:first-child .pvk{display:inline}
+html body #log #card .pv{background:var(--surface2);border:1px solid var(--border2);border-radius:8px;padding:3px 6px;min-width:0}
+html body #log #card .pvk{display:block;font:700 var(--fs-xs) var(--sans);letter-spacing:.06em;color:var(--muted)}
+html body #log #card .pv b{display:block;font:700 var(--fs-md) var(--sans);color:#fff;font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;line-height:1.15}
+html body #log #card .pvals .pv:first-child b{white-space:normal}
+html body #log #card .pv.none b{font-weight:600;font-size:var(--fs-sm);color:var(--muted)}
+
+/* desk-p102 (25l): the BATCH button, the picker on the field card, the green ring on picked pins */
+/* desk-p105: the ⧉ icon is a Leaflet control under the +/-, the zoom buttons' size */
+#b-batch-ctl{margin-top:8px !important;border:2px solid rgba(0,0,0,.2);border-radius:4px;overflow:hidden}
+#b-batch-ctl #b-batch{display:flex;align-items:center;justify-content:center;width:30px;height:30px;padding:0;margin:0;border:0;border-radius:0;background:rgba(17,19,28,.94);color:#e8ecf7;cursor:pointer;box-shadow:none}
+#b-batch-ctl #b-batch .bbi{font-size:18px;line-height:1}
+html.kapp body #b-batch-ctl{margin:8px 0 0 12px !important;border:1px solid rgba(255,255,255,.2) !important;border-radius:11px !important;box-shadow:0 2px 8px rgba(0,0,0,.5) !important}
+html.kapp body #b-batch-ctl #b-batch{width:48px !important;height:48px !important}
+html.kapp body #b-batch-ctl #b-batch .bbi{font-size:var(--fs-xl)}
+#b-batch-ctl #b-batch.on{background:#1e7d32 !important;border-color:#8ee59a !important;color:#fff !important;box-shadow:0 0 0 3px rgba(52,199,89,.45),0 2px 8px rgba(0,0,0,.5) !important}
+.bpk .pin{box-shadow:0 0 0 4px #34c759,0 0 0 7px rgba(0,0,0,.55) !important}
+#list .row.bpk{box-shadow:inset 0 0 0 3px #34c759}
+#card .bpick{border:2px solid #34c759;border-radius:12px;padding:8px 10px;margin:0 0 8px;background:rgba(52,199,89,.08)}
+#card .bpick .bph{font:800 var(--fs-lg) var(--sans);color:#8ee59a;letter-spacing:.03em}
+#card .bpick .bpm{color:var(--muted);font:600 var(--fs-sm) var(--sans);margin-top:3px}
+#card .bpick .bchips{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}
+#card .bpick .bchip{border:1px solid #34c759;background:rgba(17,19,28,.9);color:#e8ecf7;border-radius:999px;padding:5px 10px;font:600 var(--fs-sm) var(--sans);max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#card .bpick .bchip b{color:#8ee59a}
+#card .bpick .bpb{display:grid !important;grid-template-columns:repeat(2,minmax(0,1fr)) !important;gap:6px;margin-top:8px}
+html body #log #card.bpicking .acts #b-lock{display:none !important}
+/* desk-p104: Batch on the card's Route | NVFR row; picking turns the card border and the button green */
+html body #log #card .navbtns .bbtn{min-height:38px!important;justify-content:center;font:700 var(--fs-sm) var(--sans)!important;color:#8ee59a;border-color:#2f6b3a}
+html body #log #card .navbtns .bbtn.on{background:#1e7d32!important;border-color:#8ee59a!important;color:#fff!important;box-shadow:0 0 0 2px rgba(52,199,89,.45)}
+@media (any-pointer:coarse){ html body #log #card .navbtns .bbtn{min-height:40px!important} }
+html body #log #card.bpicking{border-color:#34c759!important;box-shadow:0 0 0 3px rgba(52,199,89,.55),0 2px 10px rgba(0,0,0,.45)!important}
+#card .bpick .bpb .act{min-height:48px}
+#card .bpick .bpb .bgo{background:#1e7d32;border-color:#8ee59a;color:#fff;font-weight:800}
+#card .bpick .bpb #b-blk{grid-column:1/-1 !important;min-height:60px;font:800 var(--fs-xl) var(--sans);white-space:nowrap}
+#card .multi.bman{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+#card .bpick .bpb #b-bstart[disabled]{opacity:.45}
+#card .multi.bman .bunb{margin-left:auto;border:1px solid var(--border2);background:var(--surface2);color:#e8ecf7;border-radius:8px;padding:5px 10px;font:600 var(--fs-sm) var(--sans)}
+</style>
 <script>
 /* SCREEN REPORT every 30 s + "map" once the map is drawn (10/27) */
 (function(){
@@ -5845,7 +6289,16 @@ window.__micDiag = async function(){
       /* desk-p54: the offline banner (seconds showing now, episodes today, last one's length) */
       net: window.__netReport ? window.__netReport() : null,
       /* desk-p64: the aerial self-tests (one parcel aerial of the open county, one square of each county copied ahead), per county */
-      aer: (window.DeskImagery && DeskImagery.aerialReport) ? DeskImagery.aerialReport() : null };
+      aer: (window.DeskImagery && DeskImagery.aerialReport) ? DeskImagery.aerialReport() : null,
+      /* desk-p95 (fix 23c): what the map DRAWS, not what is saved: the centre and zoom on screen, whether that centre sits inside the
+         open county's pins, and who chose the county today (tap / folder / office; null = the server's list opened it) */
+      drawn: (function(){ try { if (!window.map || !map.getCenter) return null; var c = map.getCenter(), z = map.getZoom(), inC = null;
+        var rs = (window.state && state.seqs) || [], la0 = 90, la1 = -90, lo0 = 180, lo1 = -180, n = 0;
+        for (var i = 0; i < rs.length; i++) { var la = Number(rs[i].lat), lo = Number(rs[i].lng != null ? rs[i].lng : rs[i].lon); if (!isFinite(la) || !isFinite(lo) || !la) continue; n++;
+          if (la < la0) la0 = la; if (la > la1) la1 = la; if (lo < lo0) lo0 = lo; if (lo > lo1) lo1 = lo; }
+        if (n) inC = c.lat >= la0 - 0.05 && c.lat <= la1 + 0.05 && c.lng >= lo0 - 0.05 && c.lng <= lo1 + 0.05;
+        var pk = window._countyPick ? window._countyPick() : null;
+        return { lat: Math.round(c.lat * 1e3) / 1e3, lng: Math.round(c.lng * 1e3) / 1e3, z: z, inCounty: inC, pick: pk ? (pk.b + ':' + pk.by) : null }; } catch (e) { return null; } })() };
   } catch (e) { return { err: String(e.message || e).slice(0, 120) }; } }
   window.__deskScreen = function(){ var sc = screen(); try { if (JSON.stringify(sc).length > 2900) { sc.offlineReady = null; sc.ask = null; } } catch (e) {} return sc; };
   function tick(){ var sc = screen(); try { if (JSON.stringify(sc).length > 2900) { sc.offlineReady = null; sc.ask = null; } } catch (e) {} if (!sentMap && sc.view === 'map') { sentMap = true; window.__deskPing && __deskPing('map', { screen: sc }); } else window.__deskPing && __deskPing('screen', { screen: sc }); }
