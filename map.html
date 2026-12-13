@@ -8,13 +8,16 @@
 (function(){
   var U = 'https://us-central1-lhv-field-log.cloudfunctions.net/deskPing';
   var U2 = 'https://deskping-b556olotwq-uc.a.run.app/';   /* desk-p56: the same function's own Cloud Run address */
+  /* 12/13 audit D1: the start ping runs before the page defines DESK_BUILD, so it always said build "" and the server could never
+     say "behind". make_map.js writes the page's own build here; the ping uses it until DESK_BUILD exists. */
+  var B0 = 'desk-p113';
   var drv = ''; try { drv = (new URLSearchParams(location.search).get('as') || localStorage.getItem('fieldlog_driver_id') || '').toUpperCase(); } catch (e) {}
   // a look-only page or an office test (?look=1 / ?as=) never reports as a driver (full audit 10/27 night #1)
   var _quiet = /[?&](look=1|as=)/.test(location.search); try { if (sessionStorage.getItem('lhv_look') === '1' && !/[?&]look=0/.test(location.search)) _quiet = true; } catch (e) {}
   // office live tests only (desk-p51): ?pingas=DS reports as the OFFICE session (sessions/DS), never as a driver
   if (/[?&]pingas=DS(&|$)/.test(location.search) && /[?&]livetest=1/.test(location.search) && !/[?&]look=1/.test(location.search)) { drv = 'DS'; _quiet = false; }
   window.__deskPing = function(stage, extra){ try { if (!drv) { try { drv = String(localStorage.getItem('fieldlog_driver_id') || '').toUpperCase(); } catch (e) {} }
-    if (!drv || _quiet) return; var b = { drv: drv, stage: stage, build: (window.DESK_BUILD || ''), path: location.pathname, online: navigator.onLine,
+    if (!drv || _quiet) return; var b = { drv: drv, stage: stage, build: (window.DESK_BUILD || B0), path: location.pathname, online: navigator.onLine,
       sw: (navigator.serviceWorker && navigator.serviceWorker.controller) ? navigator.serviceWorker.controller.scriptURL.split('/').pop() : '' };
     for (var k in (extra || {})) b[k] = extra[k];
     try { if (window.__deskPingExtra) { var x = window.__deskPingExtra(stage) || {}; for (var k2 in x) b[k2] = x[k2]; } } catch (e) {}
@@ -1142,7 +1145,7 @@ var Q = new URLSearchParams(location.search);
 var LOOK = (function(){ try { if (Q.get('look') === '1') sessionStorage.setItem('lhv_look', '1'); else if (Q.get('look') === '0') sessionStorage.removeItem('lhv_look'); return sessionStorage.getItem('lhv_look') === '1'; } catch (e) { return Q.get('look') === '1'; } })();
 var MOCK = window.__DESK_MOCK || null;   // folder URL of a mock drive file — localhost + ?mock= ONLY (see <head>)
 var MOCK_ASOF = MOCK && /^\d{4}-\d{2}-\d{2}$/.test(Q.get('asof') || '') ? Q.get('asof') : null;   // mock only: pretend today is this date
-var DESK_BUILD = 'desk-p112';
+var DESK_BUILD = 'desk-p113';
 // ROUTING lives in a SEPARATE module, docs/desk/route.js, which plugs in through DeskAPI
 // below (section 13) when the page is opened with ?route=1: "Route here" on every parcel
 // card, started by the driver only — never automatically, never chained to the next stop.
@@ -2154,18 +2157,36 @@ function wireJobDriven(){
 // The camera checks in (hbCam) every few seconds. Silent here for 2 min while the laptop's own beat round-trips = the
 // listeners are stalled: re-attach them all; if the server still has the camera fresh after that, rebuild the socket
 // too. A close the server has and the listeners never delivered counts the same. No reload, nothing for the driver.
+// desk-p113 (12/7 cost audit; 11/27 10 PM-1 AM: 2.42 GiB from this loop re-attaching every ~110 s all night, each
+// re-attach downloading every listened node again): it repairs only while there is a drive to protect and a camera to hear:
+//  - no camera to hear (the server's own camera beat is stale too: phone off, app closed) = nothing to repair;
+//  - off-drive (no parcel open, no route panel, not moving, and no close in the last 30 min: night, lunch, the laptop left
+//    awake) = it stands down; the 30-s ping still carries closes, office commands and Ask answers;
+//  - during a drive: the first two tries ~110 s apart as before, then 5, 10 and 15 min (the ping carries the closes meanwhile);
+//  - the socket is rebuilt once per stall (the second try), never in a loop.
+function _lsnLastCloseAt(){ try { var m = 0, L = (typeof _serverLogs !== "undefined" && _serverLogs) || {}; for (var k in L) { var c = Number(L[k] && L[k].closedAt) || 0; if (c > m) m = c; } return m; } catch (e) { return 0; } }
+function _lsnOnDrive(){
+  try {
+    if (_camOpen) return true;
+    var rs = document.getElementById('route-slot'); if (rs && rs.style.display !== 'none' && rs.offsetParent !== null) return true;
+    if (Gps.pos && Gps.fixAt && Date.now() - Gps.fixAt < 120000 && Number(Gps.speedKn || 0) * 1.1508 >= 3) return true;
+    var lc = _lsnLastCloseAt(); return !!(lc && Date.now() - lc < 30 * 60000);
+  } catch (e) { return true; }
+}
 function _lsnWatch(){
   try {
     if (!link || !link.reattach || !link.connected) return;
     var now = Date.now(), silent = _hbHeardAt ? now - _hbHeardAt : Infinity;
     var srvFresh = !!(_lsnW.srvAt && now - _lsnW.srvAt < 120000 && _lsnW.srvHbAge != null && _lsnW.srvHbAge < 60000 && String(_lsnW.srvHb) !== String(_camHbLast));
     if (silent < 120000 && !_lsnW.missed) return;
-    var recent = !!(_hbHeardAt && silent < 30 * 60000);
-    var gap = (srvFresh || _lsnW.missed) ? 110000 : (recent ? 170000 : 15 * 60000);
+    if (!srvFresh && !_lsnW.missed) { _lsnW.idle = 'no camera to hear'; return; }   /* p113: camera off too = nothing stalled worth a download */
+    if (!_lsnW.missed && !_lsnOnDrive()) { _lsnW.idle = 'off-drive'; return; }       /* p113: night, lunch, laptop left awake */
+    _lsnW.idle = '';
+    var gap = _lsnW.n < 2 ? 110000 : [300000, 600000, 900000][Math.min(2, _lsnW.n - 2)];   /* p113: 2 quick tries, then 5/10/15 min */
     if (now - _lsnW.lastFix < gap) return;
     var why = (_lsnW.missed ? _lsnW.missed + ' close(s) only the server had' : 'camera unheard ' + (isFinite(silent) ? Math.round(silent / 1000) + ' s' : 'yet')) + (srvFresh ? ', server has it ' + Math.round(_lsnW.srvHbAge / 1000) + ' s old' : '');
     _lsnW.lastFix = now; _lsnW.n++; _lsnW.missed = 0;
-    if (_lsnW.n >= 2 && srvFresh && link.kickSocket) link.kickSocket(why);
+    if (_lsnW.n === 2 && srvFresh && link.kickSocket) link.kickSocket(why);   /* p113: once per stall, not every try */
     link.reattach(why);
   } catch (e) {}
 }
